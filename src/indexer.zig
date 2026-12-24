@@ -262,6 +262,75 @@ fn clampBatchSize(raw: u64) u64 {
     return @max(1, raw);
 }
 
+/// 块 `block_number` 是否处于可能发生链重组的窗口内。
+/// `reorg_depth == 0` 关闭检测；历史追赶期落后链尖超过 `reorg_depth` 时已确认，
+/// 无需发 `eth_getBlockByNumber` 做 hash 比对或记录。
+fn withinReorgWindow(block_number: u64, tip: u64, reorg_depth: u32) bool {
+    if (reorg_depth == 0) return false;
+    return tip <= block_number +| @as(u64, reorg_depth);
+}
+
+/// 历史追赶期间只要 `current <= known_tip` 就还有已确认存在的块待扫，不必每批重打 `eth_blockNumber`。
+fn needsTipRefresh(tip_known: bool, current: u64, known_tip: u64, replay_limit: u64) bool {
+    if (!tip_known) return true;
+    if (replay_limit != 0 and current <= replay_limit and known_tip >= replay_limit) return false;
+    return current > known_tip;
+}
+
+/// 合并历史上限 `end_block` 与重放窗口 `replay_limit`（0 表示无重放限制）的有效闭区间上界。
+fn effectiveUpperBound(end_block: ?u64, replay_limit: u64) ?u64 {
+    if (replay_limit != 0) {
+        if (end_block) |eb| return @min(eb, replay_limit);
+        return replay_limit;
+    }
+    return end_block;
+}
+
+/// `current` 是下一待同步块（`cursorAfterBlock(done) = done + 1`），故 `end_block` 为闭区间（含）：
+/// 只有 `current > end_block` 才表示 `end_block` 这一块也已同步完成。
+fn reachedEndBlock(current: u64, end_block: ?u64) bool {
+    if (end_block) |eb| return current > eb;
+    return false;
+}
+
+/// 防止负载均衡后的滞后 RPC 节点返回低于已知链尖的 `eth_blockNumber`（Ponder #2539）。
+/// 若已有已知链尖且新返回值倒退，保留原链尖；冷启动或确认重组重置 `tip_known = false` 后接受新值。
+fn monotonicTip(tip_known: bool, prev_tip: u64, fetched_tip: u64) u64 {
+    if (tip_known and fetched_tip < prev_tip) return prev_tip;
+    return fetched_tip;
+}
+
+const batch_grow_streak: u32 = 4;
+
+const BatchGrowth = struct {
+    batch: u64,
+    streak: u32,
+};
+
+/// 连续成功 `batch_grow_streak` 批后温和恢复 `batch_size`（1.5x，至少 +1，不超过 `max_batch`），
+/// 避免偶发热点区块把批次永久锁死在极小窗口。
+fn nextBatchAfterSuccess(current: u64, max_batch: u64, streak: u32) BatchGrowth {
+    if (max_batch == 0 or current >= max_batch) return .{ .batch = current, .streak = 0 };
+    const next_streak = streak + 1;
+    if (next_streak < batch_grow_streak) return .{ .batch = current, .streak = next_streak };
+    const grown = @min(max_batch, @max(current +| 1, current +| (current / 2)));
+    return .{ .batch = grown, .streak = 0 };
+}
+
+/// 按 `from_block` 升序排列的 pending clone 是否可以合并进同一组多地址补扫。
+/// 新 clone 在创建块之前不会产出日志，从更早的 `group_from` 一并拉取语义等价且减少 RPC 次数。
+fn canMergePendingBackfill(
+    group_from: u64,
+    group_len: usize,
+    next_from: u64,
+    max_addresses: usize,
+    max_span: u64,
+) bool {
+    if (group_len >= max_addresses) return false;
+    if (next_from < group_from) return false;
+    return (next_from - group_from) <= max_span;
+}
+
 /// 主 sweep 单次 `eth_getLogs` 的默认地址数上限（`[[templates]]` 未配
 /// `max_addresses_per_request` 时）。目标规模是几千 clone，一次全塞进请求会
 /// 必然超 RPC 上限，故默认就分块。
@@ -367,6 +436,10 @@ pub const Indexer = struct {
     last_tip: std.atomic.Value(u64),
     last_snapshot_time: std.atomic.Value(i64),
     batch_size: u64,
+    /// 配置的批次上限；`shrinkBatch` 缩容后，连续成功批次可逐步恢复到此上限。
+    /// 0 表示不自动扩张（兼容测试字面量）。
+    max_batch_size: u64 = 0,
+    batch_ok_streak: u32 = 0,
     poll_interval_ms: u32,
     abi_contract: ?abi.AbiContract,
     thread: ?std.Thread,
@@ -471,6 +544,7 @@ pub const Indexer = struct {
             .last_tip = std.atomic.Value(u64).init(start_block),
             .last_snapshot_time = std.atomic.Value(i64).init(0),
             .batch_size = batch_size,
+            .max_batch_size = batch_size,
             .poll_interval_ms = poll_interval_ms,
             .abi_contract = abi_contract,
             .thread = null,
@@ -622,11 +696,88 @@ pub const Indexer = struct {
 
     /// 区间被节点拒绝时把批次减半，最小到 1。已经是单块则不再缩小。
     fn shrinkBatch(self: *Indexer) bool {
+        self.batch_ok_streak = 0;
         if (self.batch_size <= 1) return false;
         const new_batch = @max(self.batch_size / 2, 1);
         log.warn("RPC 区间超限，batch_size {} → {}", .{ self.batch_size, new_batch });
         self.batch_size = new_batch;
         return true;
+    }
+
+    /// 完整批次成功后累计计数，达到阈值时温和恢复 `batch_size`。
+    fn noteBatchSuccess(self: *Indexer) void {
+        const next = nextBatchAfterSuccess(self.batch_size, self.max_batch_size, self.batch_ok_streak);
+        if (next.batch > self.batch_size) {
+            log.info("RPC 批次恢复，batch_size {} → {}", .{ self.batch_size, next.batch });
+        }
+        self.batch_size = next.batch;
+        self.batch_ok_streak = next.streak;
+    }
+
+    /// 同步完 `block_number` 后按需记录区块 hash（仅在 reorg 窗口内）与元数据（仅开启 `track_blocks` 时）。
+    /// 两者同时需要时合并为一次 `eth_getBlockByNumber`；仅需 hash 时优先复用同链 `blocks` 表。
+    fn recordBlockAfterSync(self: *Indexer, block_number: u64, tip: u64) void {
+        const need_hash = withinReorgWindow(
+            block_number,
+            tip,
+            effectiveReorgDepth(self.contract.max_reorg_depth),
+        );
+        const need_meta = self.track_blocks and block_number > 0;
+        if (!need_hash and !need_meta) return;
+
+        if (need_meta) {
+            const block_data = (self.rpc.getBlockData(block_number) catch |e| {
+                log.warn("存储区块 {d} 元数据失败: {any}", .{ block_number, e });
+                return;
+            }) orelse return;
+            defer {
+                self.alloc.free(block_data.hash);
+                self.alloc.free(block_data.miner);
+                self.alloc.free(block_data.base_fee_per_gas);
+            }
+            self.database.upsertBlock(.{
+                .chain = self.chain,
+                .block_number = block_data.number,
+                .block_hash = block_data.hash,
+                .timestamp = block_data.timestamp,
+                .miner = block_data.miner,
+                .gas_used = block_data.gas_used,
+                .gas_limit = block_data.gas_limit,
+                .base_fee_per_gas = block_data.base_fee_per_gas,
+                .transaction_count = block_data.transaction_count,
+            }) catch |e| {
+                log.warn("存储区块 {d} 元数据失败: {any}", .{ block_number, e });
+            };
+            if (self.event_ts_needed) {
+                self.rememberBlockTimestamp(block_data.number, block_data.timestamp);
+            }
+            if (need_hash) {
+                self.database.upsertBlockHash(self.stateKey(), block_number, block_data.hash) catch |e| {
+                    log.warn("记录区块 hash 失败: {any}", .{e});
+                };
+            }
+            return;
+        }
+
+        // 仅需 reorg hash：优先查按链共享的 blocks 表，避免同链多合约重复打 RPC
+        if (self.database.getChainBlockHash(self.chain, block_number) catch null) |cached_hash| {
+            defer self.alloc.free(cached_hash);
+            self.database.upsertBlockHash(self.stateKey(), block_number, cached_hash) catch |e| {
+                log.warn("记录区块 hash 失败: {any}", .{e});
+            };
+            return;
+        }
+
+        if (self.rpc.getBlockHash(block_number)) |hash| {
+            defer if (hash) |h| self.alloc.free(h);
+            if (hash) |h| {
+                self.database.upsertBlockHash(self.stateKey(), block_number, h) catch |e| {
+                    log.warn("记录区块 hash 失败: {any}", .{e});
+                };
+            }
+        } else |e| {
+            log.warn("获取区块 {d} hash 失败: {any}", .{ block_number, e });
+        }
     }
 
     /// 解析区块时间戳。顺序：内存、blocks 表、节点。节点结果写回 blocks 表，重放不再按块打 RPC。
@@ -664,6 +815,76 @@ pub const Indexer = struct {
     fn rememberBlockTimestamp(self: *Indexer, block_number: u64, ts: u64) void {
         if (self.block_ts_cache.count() > 4096) self.block_ts_cache.clearRetainingCapacity();
         self.block_ts_cache.put(self.alloc, block_number, ts) catch {};
+    }
+
+    /// 在批量事务写库之前，使用 JSON-RPC Batch 批量预拉取本批日志涉及的缺失区块时间戳，
+    /// 并以单事务写入 `blocks` 表与内存缓存，避免开启 JS handler 时逐块串行发 RPC。
+    fn prefetchBlockTimestamps(self: *Indexer, logs: []const eth_rpc.Log) void {
+        if (!self.event_ts_needed or self.event_callback == null or logs.len == 0) return;
+
+        var missing: std.ArrayList(u64) = .empty;
+        defer missing.deinit(self.alloc);
+
+        var prev_block: ?u64 = null;
+        for (logs) |lg| {
+            if (prev_block != null and prev_block.? == lg.block_number) continue;
+            prev_block = lg.block_number;
+
+            if (self.block_ts_cache.get(lg.block_number) != null) continue;
+            if (self.database.getBlockTimestamp(self.chain, lg.block_number) catch null) |ts| {
+                self.rememberBlockTimestamp(lg.block_number, ts);
+                continue;
+            }
+            missing.append(self.alloc, lg.block_number) catch return;
+        }
+
+        if (missing.items.len <= 1) return;
+
+        var idx: usize = 0;
+        while (idx < missing.items.len) {
+            const end = @min(idx + eth_rpc.Client.max_block_batch_size, missing.items.len);
+            const batch_nums = missing.items[idx..end];
+            idx = end;
+
+            const blocks = self.rpc.getBlocksDataBatch(batch_nums) catch |e| {
+                log.warn("批量预取 {d} 个区块时间戳失败 ({any})，将按需回退单块拉取", .{ batch_nums.len, e });
+                continue;
+            };
+            defer eth_rpc.Client.freeBlockDataSlice(self.alloc, blocks);
+
+            const use_tx = self.database.backend_type != .rocksdb;
+            var tx_open = false;
+            if (use_tx) {
+                if (self.database.beginWrite()) |_| {
+                    tx_open = true;
+                } else |_| {}
+            }
+
+            for (blocks) |maybe_bd| {
+                const bd = maybe_bd orelse continue;
+                self.database.upsertBlock(.{
+                    .chain = self.chain,
+                    .block_number = bd.number,
+                    .block_hash = bd.hash,
+                    .timestamp = bd.timestamp,
+                    .miner = bd.miner,
+                    .gas_used = bd.gas_used,
+                    .gas_limit = bd.gas_limit,
+                    .base_fee_per_gas = bd.base_fee_per_gas,
+                    .transaction_count = bd.transaction_count,
+                }) catch |e| {
+                    log.warn("区块 {d} 时间戳批量落库失败: {any}", .{ bd.number, e });
+                };
+                self.rememberBlockTimestamp(bd.number, bd.timestamp);
+            }
+
+            if (tx_open) {
+                self.database.commitWrite() catch |e| {
+                    log.warn("批量写入 blocks 表事务提交失败: {any}", .{e});
+                    self.database.rollbackWrite();
+                };
+            }
+        }
     }
 
     pub fn deinit(self: *Indexer) void {
@@ -740,14 +961,54 @@ pub const Indexer = struct {
 
     /// 核心同步循环
     fn runLoop(self: *Indexer) void {
+        var known_tip: u64 = 0;
+        var tip_known = false;
         while (self.state.load(.monotonic) == .running or self.state.load(.monotonic) == .replaying) {
             self.retryDeadLetters();
-            const latest_block = self.rpc.getBlockNumber() catch |e| {
-                log.err("获取最新区块失败: {any}，{d}ms 后重试", .{ e, self.poll_interval_ms });
-                std.Io.sleep(self.rpc.io, std.Io.Duration.fromMilliseconds(self.poll_interval_ms), .real) catch {};
-                continue;
-            };
-            self.last_tip.store(latest_block, .monotonic);
+            const cur_for_tip = self.current_block.load(.monotonic);
+            if (self.replay_limit != 0 and cur_for_tip > self.replay_limit) {
+                self.replay_limit = 0;
+                if (self.state.load(.monotonic) == .replaying) {
+                    self.state.store(.running, .monotonic);
+                    log.info("合约 {s} 重放窗口完成", .{self.contract.name});
+                }
+            }
+            if (reachedEndBlock(cur_for_tip, self.contract.end_block)) {
+                if (self.template_mode) self.processPendingBackfills();
+                if (self.state.load(.monotonic) == .replaying) {
+                    self.replay_limit = 0;
+                    log.info("合约 {s} 重放完成", .{self.contract.name});
+                }
+                log.info("{s} {s} 已同步到 end_block #{d}，停止同步", .{
+                    if (self.template_mode) "模板" else "合约",
+                    self.contract.name,
+                    self.contract.end_block.?,
+                });
+                self.database.upsertSyncState(.{
+                    .contract_address = self.stateKey(),
+                    .last_synced_block = cur_for_tip,
+                    .status = "stopped",
+                }) catch |e| {
+                    log.warn("写入 end_block 停机状态失败: {any}", .{e});
+                };
+                self.state.store(.stopped, .monotonic);
+                break;
+            }
+            if (needsTipRefresh(tip_known, cur_for_tip, known_tip, self.replay_limit)) {
+                const fetched_tip = self.rpc.getBlockNumber() catch |e| {
+                    log.err("获取最新区块失败: {any}，{d}ms 后重试", .{ e, self.poll_interval_ms });
+                    std.Io.sleep(self.rpc.io, std.Io.Duration.fromMilliseconds(self.poll_interval_ms), .real) catch {};
+                    continue;
+                };
+                const next_tip = monotonicTip(tip_known, known_tip, fetched_tip);
+                if (tip_known and fetched_tip < known_tip) {
+                    log.warn("RPC 返回滞后的最新区块 #{d}（低于已知链尖 #{d}），保持原链尖", .{ fetched_tip, known_tip });
+                }
+                known_tip = next_tip;
+                tip_known = true;
+                self.last_tip.store(known_tip, .monotonic);
+            }
+            const latest_block = known_tip;
 
             // 模板模式：先把新发现 clone 的历史区间补扫完（并入 live），再推进主游标。
             // 放在 tip 判断之前：已追上 tip 时也要处理补扫。
@@ -761,6 +1022,26 @@ pub const Indexer = struct {
                     log.info("合约 {s} 重放窗口完成", .{self.contract.name});
                 }
             }
+            if (reachedEndBlock(current, self.contract.end_block)) {
+                if (self.state.load(.monotonic) == .replaying) {
+                    self.replay_limit = 0;
+                    log.info("合约 {s} 重放完成", .{self.contract.name});
+                }
+                log.info("{s} {s} 已同步到 end_block #{d}，停止同步", .{
+                    if (self.template_mode) "模板" else "合约",
+                    self.contract.name,
+                    self.contract.end_block.?,
+                });
+                self.database.upsertSyncState(.{
+                    .contract_address = self.stateKey(),
+                    .last_synced_block = current,
+                    .status = "stopped",
+                }) catch |e| {
+                    log.warn("写入 end_block 停机状态失败: {any}", .{e});
+                };
+                self.state.store(.stopped, .monotonic);
+                break;
+            }
             // 游标是「下一个待同步块」（cursorAfterBlock = done+1），所以等于 tip 的
             // 那一块**还没扫过**——只有 current > latest 才算真追平。
             // 与 bridgeToTip 共用 bridgeNeedsScan（cursor <= latest 就要扫），
@@ -772,14 +1053,15 @@ pub const Indexer = struct {
                     log.info("合约 {s} 重放完成", .{self.contract.name});
                 }
                 // 有 live 地址就进 WSS，地址按块分成多路订阅。还没有地址时留在 HTTP 轮询里等。
-                // 新 clone 会把读循环打断，补扫后再订。
-                if (self.hasWsConfig() and (!self.template_mode or self.templateLiveFit() == .subscribe)) {
+                // 新 clone 会把读循环打断，补扫后再订。配置了 end_block 时保持 HTTP 轮询以便到达上界即停。
+                if (self.contract.end_block == null and self.hasWsConfig() and (!self.template_mode or self.templateLiveFit() == .subscribe)) {
                     log.info("{s} {s} 已追上 tip (#{d})，切换到 WSS 订阅模式", .{
                         if (self.template_mode) "模板" else "合约",
                         self.contract.name,
                         latest_block,
                     });
                     self.runLiveWs();
+                    tip_known = false;
                     const still = self.state.load(.monotonic);
                     if (still != .running and still != .replaying) break;
                     if (!self.template_mode) break;
@@ -789,12 +1071,15 @@ pub const Indexer = struct {
                 continue;
             }
 
-            // 链重组检测：检查上一个已同步区块的 hash 是否变化
-            if (current > self.contract.from_block) {
+            // 链重组检测：仅在接近链尖（reorg 窗口内）时比对上一已同步区块 hash，
+            // 避免历史追赶阶段对已确认旧块重复发 eth_getBlockByNumber。
+            const reorg_depth = effectiveReorgDepth(self.contract.max_reorg_depth);
+            if (current > self.contract.from_block and withinReorgWindow(current - 1, latest_block, reorg_depth)) {
                 if (self.detectAndHandleReorg(current - 1)) |fork_block| {
                     if (fork_block < current - 1) {
                         log.warn("合约 {s} 检测到链重组，回滚到区块 {}", .{ self.contract.name, fork_block });
                         self.current_block.store(fork_block, .monotonic);
+                        tip_known = false;
                         continue;
                     }
                 } else |e| {
@@ -803,10 +1088,12 @@ pub const Indexer = struct {
             }
 
             var to_block = inclusiveChunkEnd(current, self.batch_size, latest_block);
-            if (self.replay_limit != 0) to_block = @min(to_block, self.replay_limit);
+            if (effectiveUpperBound(self.contract.end_block, self.replay_limit)) |bound| {
+                to_block = @min(to_block, bound);
+            }
             log.debug("同步 {s}: 区块 {} ~ {}", .{ self.contract.name, current, to_block });
 
-            self.syncRange(current, to_block) catch |e| {
+            const synced_to = self.syncRange(current, to_block) catch |e| {
                 if (e == error.RpcLimitExceeded) {
                     if (!self.shrinkBatch()) {
                         log.warn("单块仍超过 RPC 上限，等待 10s 后重试", .{});
@@ -819,25 +1106,16 @@ pub const Indexer = struct {
                 continue;
             };
 
-            // 记录本批次最后一个区块的 hash（用于下次重组检测）
-            if (self.rpc.getBlockHash(to_block)) |hash| {
-                defer if (hash) |h| self.alloc.free(h);
-                if (hash) |h| {
-                    self.database.upsertBlockHash(self.stateKey(), to_block, h) catch |e| {
-                        log.warn("记录区块 hash 失败: {any}", .{e});
-                    };
-                }
-            } else |e| {
-                log.warn("获取区块 {d} hash 失败: {any}", .{ to_block, e });
+            if (synced_to < to_block) {
+                _ = self.shrinkBatch();
+            } else {
+                self.noteBatchSuccess();
             }
 
-            if (self.track_blocks and to_block > 0) {
-                self.storeBlockMetadata(to_block) catch |e| {
-                    log.warn("存储区块 {d} 元数据失败: {any}", .{ to_block, e });
-                };
-            }
+            // 按需记录区块 hash（仅 reorg 窗口内）与元数据（合并为单次 RPC）
+            self.recordBlockAfterSync(synced_to, latest_block);
 
-            self.current_block.store(cursorAfterBlock(to_block), .monotonic);
+            self.current_block.store(cursorAfterBlock(synced_to), .monotonic);
 
             self.database.upsertSyncState(.{
                 .contract_address = self.stateKey(),
@@ -893,28 +1171,40 @@ pub const Indexer = struct {
     /// HTTP 追到 tip，用于切入/重连 WSS 前的 gap bridge。
     /// 游标停在链尖时这一块还没扫过，断线重连必须把它算进去。
     fn bridgeToTip(self: *Indexer) !void {
+        var known_tip: u64 = 0;
+        var tip_known = false;
         while (self.state.load(.monotonic) == .running or self.state.load(.monotonic) == .replaying) {
-            const latest = try self.rpc.getBlockNumber();
             const current = self.current_block.load(.monotonic);
+            if (needsTipRefresh(tip_known, current, known_tip, 0)) {
+                const fetched_tip = try self.rpc.getBlockNumber();
+                const next_tip = monotonicTip(tip_known, known_tip, fetched_tip);
+                if (tip_known and fetched_tip < known_tip) {
+                    log.warn("WSS bridge: RPC 返回滞后的最新区块 #{d}（低于已知链尖 #{d}），保持原链尖", .{ fetched_tip, known_tip });
+                }
+                known_tip = next_tip;
+                tip_known = true;
+                self.last_tip.store(known_tip, .monotonic);
+            }
+            const latest = known_tip;
             if (!bridgeNeedsScan(current, latest)) return;
 
             const to_block = inclusiveChunkEnd(current, self.batch_size, latest);
-            self.syncRange(current, to_block) catch |e| {
+            const synced_to = self.syncRange(current, to_block) catch |e| {
                 if (e == error.RpcLimitExceeded) {
                     if (!self.shrinkBatch()) return e;
                     continue;
                 }
                 return e;
             };
+            if (synced_to < to_block) {
+                _ = self.shrinkBatch();
+            } else {
+                self.noteBatchSuccess();
+            }
 
-            if (self.rpc.getBlockHash(to_block)) |hash| {
-                defer if (hash) |h| self.alloc.free(h);
-                if (hash) |h| {
-                    self.database.upsertBlockHash(self.stateKey(), to_block, h) catch {};
-                }
-            } else |_| {}
+            self.recordBlockAfterSync(synced_to, latest);
 
-            self.current_block.store(cursorAfterBlock(to_block), .monotonic);
+            self.current_block.store(cursorAfterBlock(synced_to), .monotonic);
             self.database.upsertSyncState(.{
                 .contract_address = self.stateKey(),
                 .last_synced_block = self.current_block.load(.monotonic),
@@ -925,30 +1215,32 @@ pub const Indexer = struct {
 
     /// 把 `[from_block, to_block]` 按批次补上。每段成功后游标前移，中途失败时已完成的段留在库里。
     fn fillLiveGap(self: *Indexer, from_block: u64, to_block: u64) !void {
+        const tip = @max(self.last_tip.load(.monotonic), to_block);
         var from = from_block;
         while (nextLiveChunkEnd(from, self.batch_size, to_block)) |end| {
             const state = self.state.load(.monotonic);
             if (state != .running and state != .replaying) return error.Stopped;
-            self.syncRange(from, end) catch |e| {
+            const synced_to = self.syncRange(from, end) catch |e| {
                 if (e == error.RpcLimitExceeded) {
                     if (!self.shrinkBatch()) return e;
                     continue;
                 }
                 return e;
             };
-            if (self.rpc.getBlockHash(end)) |hash| {
-                defer if (hash) |h| self.alloc.free(h);
-                if (hash) |h| {
-                    self.database.upsertBlockHash(self.stateKey(), end, h) catch {};
-                }
-            } else |_| {}
-            self.current_block.store(cursorAfterBlock(end), .monotonic);
+            if (synced_to < end) {
+                _ = self.shrinkBatch();
+            } else {
+                self.noteBatchSuccess();
+            }
+            self.recordBlockAfterSync(synced_to, tip);
+            self.current_block.store(cursorAfterBlock(synced_to), .monotonic);
             self.database.upsertSyncState(.{
                 .contract_address = self.stateKey(),
                 .last_synced_block = self.current_block.load(.monotonic),
                 .status = "running",
             }) catch {};
-            from = end + 1;
+            if (synced_to == std.math.maxInt(u64)) break;
+            from = synced_to + 1;
         }
     }
 
@@ -956,6 +1248,7 @@ pub const Indexer = struct {
         const synced = liveSyncedBlock(self.current_block.load(.monotonic), block_number) orelse return;
         const next = cursorAfterBlock(synced);
         self.current_block.store(next, .monotonic);
+        self.last_tip.store(@max(self.last_tip.load(.monotonic), block_number), .monotonic);
         self.database.upsertSyncState(.{
             .contract_address = self.stateKey(),
             .last_synced_block = next,
@@ -964,16 +1257,7 @@ pub const Indexer = struct {
             log.warn("WSS 更新同步状态失败: {any}", .{e});
         };
 
-        if (self.rpc.getBlockHash(block_number)) |hash| {
-            defer if (hash) |h| self.alloc.free(h);
-            if (hash) |h| {
-                self.database.upsertBlockHash(self.stateKey(), block_number, h) catch {};
-            }
-        } else |_| {}
-
-        if (self.track_blocks and block_number > 0) {
-            self.storeBlockMetadata(block_number) catch {};
-        }
+        self.recordBlockAfterSync(block_number, block_number);
     }
 
     fn handleRemovedLog(self: *Indexer, block_number: u64) void {
@@ -1366,10 +1650,10 @@ fn rememberLiveLog(self: *Indexer, lg: eth_rpc.Log) void {
     };
 }
 
-    /// 同步指定区块范围。
+    /// 同步指定区块范围，返回实际已确认同步完成的闭区间终点（遇到 10k 截断时可能小于 `to_block`）。
     /// - 单合约模式：只过滤该合约地址
     /// - 模板模式：过滤全部 live clone 地址（空集合不发请求，见 makeLogFilter）
-    fn syncRange(self: *Indexer, from_block: u64, to_block: u64) !void {
+    fn syncRange(self: *Indexer, from_block: u64, to_block: u64) !u64 {
         if (self.template_mode) {
             return self.syncRangeWithAddresses(self.template_set.all(), from_block, to_block);
         }
@@ -1377,26 +1661,22 @@ fn rememberLiveLog(self: *Indexer, lg: eth_rpc.Log) void {
         return self.syncRangeWithAddresses(&addrs, from_block, to_block);
     }
 
-    /// 用给定地址集合拉取并处理 `[from_block, to_block]` 的日志。
+    /// 用给定地址集合拉取并处理 `[from_block, to_block]` 的日志，返回所有地址分块共同确认完成的闭区间终点。
     /// 地址集合为空时**直接返回、不发起任何 RPC**——空集合等价于"不过滤地址"（携转约束 1）。
     ///
     /// 地址集合按 `max_addresses_per_request` 分块（模板模式地址数可达数千，一次请求必然
-    /// 超 RPC 上限）：块与块恰好铺满整个集合，每块对**同一个** `[from_block, to_block]`
-    /// 独立 `getLogs`。因此区间内不遗漏（分块铺满、每块都处理），正常路径也不重复（地址互斥，
-    /// getLogs 按地址过滤）。
-    ///
-    /// 但若前几块已落库、后面的块失败，整轮 `try` 中断后下一轮会重取整段，重复日志仍会到达
-    /// `processLog`。`insertEventLog` 返回 false 时不写第二行，也不跑余额追踪和事件回调，
-    /// 所以投影不会二次累加。工厂发现仍会再跑，并且必须幂等。
+    /// 超 RPC 上限）：块与块恰好铺满整个集合，每块对**同一个** `[from_block, effective_to]`
+    /// 独立 `getLogs`。若某块在 10k 条截断于更小的 `done_to`，则收窄 `effective_to`，
+    /// 调用方将游标推进到 `effective_to + 1` 并缩小下轮批次，避免重复拉取前半段已处理区块。
     fn syncRangeWithAddresses(
         self: *Indexer,
         addresses: []const []const u8,
         from_block: u64,
         to_block: u64,
-    ) !void {
+    ) !u64 {
         if (addresses.len == 0) {
             log.debug("模板 {s}: 地址集合为空，跳过区块 {}~{}（不发请求）", .{ self.contract.name, from_block, to_block });
-            return;
+            return to_block;
         }
 
         const topics = try self.buildEventTopics();
@@ -1405,14 +1685,17 @@ fn rememberLiveLog(self: *Indexer, lg: eth_rpc.Log) void {
         defer self.alloc.free(topics_key);
         const topics_opt: ?[]const []const u8 = if (topics.len > 0) topics else null;
 
-        // 分块只影响"一次请求带多少地址"；区间边界（from/to）与单块路径完全一致。
+        // 分块只影响"一次请求带多少地址"；若某块截断则收窄后续分块上界并返回共同确认的终点。
+        var effective_to = to_block;
         var chunk: usize = 0;
         while (addressChunkAt(addresses.len, self.max_addresses_per_request, chunk)) |b| : (chunk += 1) {
-            try self.syncRangeChunk(addresses[b[0]..b[1]], topics_opt, topics_key, from_block, to_block);
+            const done_to = try self.syncRangeChunk(addresses[b[0]..b[1]], topics_opt, topics_key, from_block, effective_to);
+            if (done_to < effective_to) effective_to = done_to;
         }
+        return effective_to;
     }
 
-    /// 单块地址的实际拉取 + 落库（分块由 `syncRangeWithAddresses` 负责）。
+    /// 单块地址的实际拉取 + 落库（分块由 `syncRangeWithAddresses` 负责），返回已确认完成的闭区间终点。
     fn syncRangeChunk(
         self: *Indexer,
         addresses: []const []const u8,
@@ -1420,7 +1703,7 @@ fn rememberLiveLog(self: *Indexer, lg: eth_rpc.Log) void {
         topics_key: []const u8,
         from_block: u64,
         to_block: u64,
-    ) !void {
+    ) !u64 {
         if (self.database.logCacheEnabled()) {
             return self.syncRangeChunkCached(addresses, topics, topics_key, from_block, to_block);
         }
@@ -1480,18 +1763,20 @@ fn rememberLiveLog(self: *Indexer, lg: eth_rpc.Log) void {
         self.alloc.free(via);
     }
 
-    /// 不走缓存的一次拉取。单块被截断且地址不止一个时对半再拉，避免游标停在这一块上。
+    /// 不走缓存的一次拉取，返回已确认同步完成的闭区间终点。
+    /// 单块被截断且地址不止一个时对半再拉；多块 10k 截断且前半段完整时推进到 `page.end_block`，避免重拉前半段。
     fn pullUncached(
         self: *Indexer,
         addresses: []const []const u8,
         topics: ?[]const []const u8,
         from_block: u64,
         to_block: u64,
-    ) !void {
-        const filter = makeLogFilter(addresses, topics, from_block, to_block) orelse return;
+    ) !u64 {
+        const filter = makeLogFilter(addresses, topics, from_block, to_block) orelse return to_block;
         const logs = self.rpc.getLogs(filter) catch |e| {
             if (e == error.RpcLimitExceeded and from_block == to_block) {
-                return self.consumeReceiptBlock(addresses, topics, from_block);
+                try self.consumeReceiptBlock(addresses, topics, from_block);
+                return to_block;
             }
             return e;
         };
@@ -1500,9 +1785,9 @@ fn rememberLiveLog(self: *Indexer, lg: eth_rpc.Log) void {
         if (page.truncated and page.keep == 0) {
             if (splitAddressCount(addresses.len, from_block, to_block)) |mid| {
                 log.warn("区块 {d} 日志达到节点上限，{d} 个地址拆成两段再拉", .{ from_block, addresses.len });
-                try self.pullUncached(addresses[0..mid], topics, from_block, to_block);
-                try self.pullUncached(addresses[mid..], topics, from_block, to_block);
-                return;
+                const left_end = try self.pullUncached(addresses[0..mid], topics, from_block, to_block);
+                const right_end = try self.pullUncached(addresses[mid..], topics, from_block, left_end);
+                return @min(left_end, right_end);
             }
             if (topics) |list| {
                 if (splitTopicCount(list.len, from_block, to_block)) |mid| {
@@ -1515,17 +1800,21 @@ fn rememberLiveLog(self: *Indexer, lg: eth_rpc.Log) void {
                     try self.appendBlockLogs(addresses, list[0..mid], from_block, to_block, &merged);
                     try self.appendBlockLogs(addresses, list[mid..], from_block, to_block, &merged);
                     try self.processFetchedLogs(merged.items);
-                    return;
+                    return to_block;
                 }
             }
-            if (from_block == to_block) return self.consumeReceiptBlock(addresses, topics, from_block);
+            if (from_block == to_block) {
+                try self.consumeReceiptBlock(addresses, topics, from_block);
+                return to_block;
+            }
             return error.RpcLimitExceeded;
         }
         try self.processFetchedLogs(logs[0..page.keep]);
         if (page.truncated) {
-            log.warn("eth_getLogs 返回 {d} 条，只确认到区块 {d}，其余下轮再要", .{ logs.len, page.end_block });
-            return error.RpcLimitExceeded;
+            log.warn("eth_getLogs 返回 {d} 条，已确认到区块 {d}，剩余下轮缩小批次继续", .{ logs.len, page.end_block });
+            return page.end_block;
         }
+        return to_block;
     }
 
     /// 把这一段的日志追加进 `out`，调用方再按 log index 排序后统一处理。
@@ -1588,7 +1877,7 @@ fn rememberLiveLog(self: *Indexer, lg: eth_rpc.Log) void {
         topics_key: []const u8,
         from_block: u64,
         to_block: u64,
-    ) !void {
+    ) !u64 {
         const Group = struct {
             holes: []log_cache_mod.BlockSpan,
             addrs: std.ArrayList([]const u8),
@@ -1630,9 +1919,12 @@ fn rememberLiveLog(self: *Indexer, lg: eth_rpc.Log) void {
             };
         }
 
+        var effective_to = to_block;
         for (groups.items) |g| {
-            try self.syncHoleGroup(g.addrs.items, g.holes, topics, topics_key, from_block, to_block);
+            const done_to = try self.syncHoleGroup(g.addrs.items, g.holes, topics, topics_key, from_block, effective_to);
+            if (done_to < effective_to) effective_to = done_to;
         }
+        return effective_to;
     }
 
     fn syncHoleGroup(
@@ -1643,17 +1935,21 @@ fn rememberLiveLog(self: *Indexer, lg: eth_rpc.Log) void {
         topics_key: []const u8,
         from_block: u64,
         to_block: u64,
-    ) !void {
+    ) !u64 {
         var cursor = from_block;
         for (holes) |hole| {
+            if (hole.from_block > to_block) break;
             if (hole.from_block > cursor) {
                 try self.replayCachedAddresses(addresses, topics, cursor, hole.from_block - 1);
             }
-            try self.fetchStoreProcess(addresses, topics, topics_key, hole.from_block, hole.to_block);
-            if (hole.to_block == std.math.maxInt(u64)) return;
-            cursor = hole.to_block + 1;
+            const hole_to = @min(hole.to_block, to_block);
+            const done_to = try self.fetchStoreProcess(addresses, topics, topics_key, hole.from_block, hole_to);
+            if (done_to < hole_to) return done_to;
+            if (hole_to == std.math.maxInt(u64)) return hole_to;
+            cursor = hole_to + 1;
         }
         if (cursor <= to_block) try self.replayCachedAddresses(addresses, topics, cursor, to_block);
+        return to_block;
     }
 
     fn fetchStoreProcess(
@@ -1663,11 +1959,12 @@ fn rememberLiveLog(self: *Indexer, lg: eth_rpc.Log) void {
         topics_key: []const u8,
         from_block: u64,
         to_block: u64,
-    ) !void {
-        const filter = makeLogFilter(addresses, topics, from_block, to_block) orelse return;
+    ) !u64 {
+        const filter = makeLogFilter(addresses, topics, from_block, to_block) orelse return to_block;
         const logs = self.rpc.getLogs(filter) catch |e| {
             if (e == error.RpcLimitExceeded and from_block == to_block) {
-                return self.storeReceiptBlock(addresses, topics, topics_key, from_block);
+                try self.storeReceiptBlock(addresses, topics, topics_key, from_block);
+                return to_block;
             }
             return e;
         };
@@ -1676,9 +1973,9 @@ fn rememberLiveLog(self: *Indexer, lg: eth_rpc.Log) void {
         if (page.truncated and page.keep == 0) {
             if (splitAddressCount(addresses.len, from_block, to_block)) |mid| {
                 log.warn("区块 {d} 日志达到节点上限，{d} 个地址拆成两段再拉", .{ from_block, addresses.len });
-                try self.fetchStoreProcess(addresses[0..mid], topics, topics_key, from_block, to_block);
-                try self.fetchStoreProcess(addresses[mid..], topics, topics_key, from_block, to_block);
-                return;
+                const left_end = try self.fetchStoreProcess(addresses[0..mid], topics, topics_key, from_block, to_block);
+                const right_end = try self.fetchStoreProcess(addresses[mid..], topics, topics_key, from_block, left_end);
+                return @min(left_end, right_end);
             }
             if (topics) |list| {
                 if (splitTopicCount(list.len, from_block, to_block)) |mid| {
@@ -1694,10 +1991,13 @@ fn rememberLiveLog(self: *Indexer, lg: eth_rpc.Log) void {
                     defer freeChainLogInputs(self.alloc, stored);
                     try self.database.storeLogCacheBatch(self.chain, addresses, topics_key, from_block, to_block, stored);
                     try self.processFetchedLogs(merged.items);
-                    return;
+                    return to_block;
                 }
             }
-            if (from_block == to_block) return self.storeReceiptBlock(addresses, topics, topics_key, from_block);
+            if (from_block == to_block) {
+                try self.storeReceiptBlock(addresses, topics, topics_key, from_block);
+                return to_block;
+            }
             return error.RpcLimitExceeded;
         }
         const kept = logs[0..page.keep];
@@ -1706,9 +2006,10 @@ fn rememberLiveLog(self: *Indexer, lg: eth_rpc.Log) void {
         try self.database.storeLogCacheBatch(self.chain, addresses, topics_key, from_block, page.end_block, stored);
         try self.processFetchedLogs(kept);
         if (page.truncated) {
-            log.warn("eth_getLogs 返回 {d} 条，只确认到区块 {d}，其余下轮再要", .{ logs.len, page.end_block });
-            return error.RpcLimitExceeded;
+            log.warn("eth_getLogs 返回 {d} 条，已确认到区块 {d}，剩余下轮缩小批次继续", .{ logs.len, page.end_block });
+            return page.end_block;
         }
+        return to_block;
     }
 
     fn replayCachedAddresses(self: *Indexer, addresses: []const []const u8, topics_filter: ?[]const []const u8, from_block: u64, to_block: u64) !void {
@@ -1738,24 +2039,33 @@ fn rememberLiveLog(self: *Indexer, lg: eth_rpc.Log) void {
                 return a.log_index < b.log_index;
             }
         }.less);
+        var replayed: std.ArrayList(eth_rpc.Log) = .empty;
+        defer {
+            for (replayed.items) |lg| self.alloc.free(lg.topics);
+            replayed.deinit(self.alloc);
+        }
+        try replayed.ensureTotalCapacity(self.alloc, slice.len);
         for (slice) |row| {
             const topics = try splitTopics(self.alloc, row.topics);
-            defer self.alloc.free(topics);
-            if (!topic0Allowed(topics_filter, topics)) continue;
-            const cached_log: eth_rpc.Log = .{
+            if (!topic0Allowed(topics_filter, topics)) {
+                self.alloc.free(topics);
+                continue;
+            }
+            replayed.appendAssumeCapacity(.{
                 .address = row.address,
                 .topics = topics,
                 .data = row.data,
                 .block_number = row.block_number,
                 .transaction_hash = row.tx_hash,
                 .log_index = row.log_index,
-            };
-            self.processLog(cached_log) catch |e| {
-                log.warn("缓存日志处理失败 (tx: {s}): {any}", .{ row.tx_hash, e });
-                self.recordFailedLog(cached_log, @errorName(e));
-            };
+            });
         }
+        if (replayed.items.len == 0) return;
+        try self.processFetchedLogs(replayed.items);
     }
+
+    /// 批量写库事务分块上限：降低单条日志 fsync 开销，同时避免长事务阻塞读连接。
+    const batch_tx_chunk: usize = 256;
 
     fn processFetchedLogs(self: *Indexer, logs: []eth_rpc.Log) !void {
         if (logs.len == 0) return;
@@ -1766,12 +2076,63 @@ fn rememberLiveLog(self: *Indexer, lg: eth_rpc.Log) void {
 
         log.info("合约 {s} 获取到 {d} 条日志", .{ self.contract.name, logs.len });
 
-        for (logs) |lg| {
-            self.processLog(lg) catch |e| {
-                log.warn("日志处理失败 (tx: {s}): {any}", .{ lg.transaction_hash, e });
-                self.recordFailedLog(lg, @errorName(e));
+        // 开启 JS handler 需要时间戳时，在事务外先用 JSON-RPC Batch 批量预拉缺失区块头，
+        // 避免在后续分块循环里逐块串行发 HTTP RPC。
+        self.prefetchBlockTimestamps(logs);
+
+        // 多条日志且非 RocksDB 且无工厂回调时，按块合并到单个 SQL 事务提交；
+        // 若块内任一条失败则整块回滚并降级逐条提交（好日志落库、坏日志进死信）。
+        const can_batch = logs.len > 1 and
+            self.database.backend_type != .rocksdb and
+            self.factory_callback == null;
+
+        if (!can_batch) {
+            for (logs) |lg| {
+                self.processLog(lg) catch |e| {
+                    log.warn("日志处理失败 (tx: {s}): {any}", .{ lg.transaction_hash, e });
+                    self.recordFailedLog(lg, @errorName(e));
+                };
+            }
+            return;
+        }
+
+        var offset: usize = 0;
+        while (offset < logs.len) {
+            const end = @min(offset + batch_tx_chunk, logs.len);
+            const chunk = logs[offset..end];
+            offset = end;
+
+            // 先在事务外预解析时间戳，避免持有写锁期间发起网络 RPC。
+            var chunk_ts: [batch_tx_chunk]u64 = @splat(0);
+            if (self.event_callback != null and self.event_ts_needed) {
+                for (chunk, 0..) |lg, i| {
+                    chunk_ts[i] = self.resolveBlockTimestamp(lg.block_number);
+                }
+            }
+
+            self.processLogChunkInTx(chunk, chunk_ts[0..chunk.len]) catch |batch_err| {
+                log.warn("批量事务处理 {d} 条日志失败 ({any})，降级逐条处理", .{ chunk.len, batch_err });
+                for (chunk) |lg| {
+                    self.processLog(lg) catch |e| {
+                        log.warn("日志处理失败 (tx: {s}): {any}", .{ lg.transaction_hash, e });
+                        self.recordFailedLog(lg, @errorName(e));
+                    };
+                }
             };
         }
+    }
+
+    fn processLogChunkInTx(self: *Indexer, chunk: []const eth_rpc.Log, pre_resolved_ts: []const u64) !void {
+        try self.database.beginWrite();
+        var txn_open = true;
+        errdefer if (txn_open) self.database.rollbackWrite();
+
+        for (chunk, 0..) |lg, i| {
+            try self.processLogCore(lg, false, pre_resolved_ts[i]);
+        }
+
+        try self.database.commitWrite();
+        txn_open = false;
     }
 
     /// 处理失败的日志写入死信。同一 `(合约, tx, log_index)` 只留一行，下一轮 `retryDeadLetters` 再跑。
@@ -1858,10 +2219,8 @@ fn rememberLiveLog(self: *Indexer, lg: eth_rpc.Log) void {
     }
 
     /// 模板模式：处理新发现 clone 的补扫队列。
-    /// 逐个 pending：区间 = `computeBackfillRange(发现块, 当前游标)`；补扫成功（或该区间已被
-    /// 主 sweep 覆盖、无需补扫）后标记 backfilled → 并入 live，由主 sweep 接管后续区块。
-    /// 失败则保持 pending、下一轮重试——边界重叠产生的重复日志由 `insertEventLog` 返回
-    /// false 跳过余额和事件回调（不落第二行），工厂发现仍会再跑一次且必须幂等。
+    /// 起始块相近的 pending 地址合并为一次多地址 `eth_getLogs` 补扫（每组最多 `max_addresses_per_request`
+    /// 个地址且起始块跨度不超过 `batch_size`），减少高频工厂逐个补扫产生的 RPC 放大。
     fn processPendingBackfills(self: *Indexer) void {
         const pending = self.snapshotPending() catch |e| {
             log.warn("模板 {s}: 补扫队列快照失败: {any}", .{ self.contract.name, e });
@@ -1873,35 +2232,77 @@ fn rememberLiveLog(self: *Indexer, lg: eth_rpc.Log) void {
         }
         if (pending.len == 0) return;
 
-        for (pending) |p| {
-            const cursor = self.current_block.load(.monotonic);
-            const range = computeBackfillRange(p.from_block, cursor);
-            if (range[0] < range[1]) {
-                self.backfillRange(p.address, range[0], range[1]) catch |e| {
-                    if (e == error.RpcLimitExceeded) {
-                        if (!self.shrinkBatch()) {
-                            log.warn("模板 {s}: 单块补扫仍超过 RPC 上限", .{self.contract.name});
-                        }
-                    } else {
-                        log.warn("模板 {s}: 补扫 {s} 失败 ({d}~{d}): {any}，保持 pending 下轮重试", .{ self.contract.name, p.address, range[0], range[1], e });
-                    }
-                    continue; // 保持 pending
-                };
-                log.info("模板 {s}: 补扫完成 {s} ({d}~{d})", .{ self.contract.name, p.address, range[0], range[1] });
+        // 按 from_block 升序排列，便于合并邻近区间的多个新 clone
+        std.mem.sort(PendingBackfill, pending, {}, struct {
+            fn less(_: void, a: PendingBackfill, b: PendingBackfill) bool {
+                return a.from_block < b.from_block;
             }
-            // 无需补扫（发现块已被主 sweep 覆盖）或补扫成功 → 并入 live
-            self.markAddressBackfilled(p.address);
+        }.less);
+
+        const max_addrs = clampAddressBatch(self.max_addresses_per_request);
+        var group_addrs: std.ArrayList([]const u8) = .empty;
+        defer group_addrs.deinit(self.alloc);
+
+        var i: usize = 0;
+        while (i < pending.len) {
+            const cursor = self.current_block.load(.monotonic);
+            const first_range = computeBackfillRange(pending[i].from_block, cursor);
+            if (first_range[0] >= first_range[1]) {
+                // 无需补扫（发现块已被主 sweep 覆盖）→ 直接并入 live
+                self.markAddressBackfilled(pending[i].address);
+                i += 1;
+                continue;
+            }
+
+            group_addrs.clearRetainingCapacity();
+            const group_from = first_range[0];
+            const max_span = clampBatchSize(self.batch_size);
+            var j = i;
+            while (j < pending.len) : (j += 1) {
+                const r = computeBackfillRange(pending[j].from_block, cursor);
+                if (r[0] >= r[1]) break;
+                if (group_addrs.items.len > 0 and !canMergePendingBackfill(group_from, group_addrs.items.len, r[0], max_addrs, max_span)) {
+                    break;
+                }
+                group_addrs.append(self.alloc, pending[j].address) catch break;
+            }
+
+            if (group_addrs.items.len == 0) {
+                i += 1;
+                continue;
+            }
+
+            self.backfillAddresses(group_addrs.items, group_from, cursor) catch |e| {
+                if (e == error.RpcLimitExceeded) {
+                    if (!self.shrinkBatch()) {
+                        log.warn("模板 {s}: 单块补扫仍超过 RPC 上限", .{self.contract.name});
+                    }
+                } else {
+                    log.warn("模板 {s}: 批量补扫 {d} 个地址失败 ({d}~{d}): {any}，保持 pending 下轮重试", .{ self.contract.name, group_addrs.items.len, group_from, cursor, e });
+                }
+                i = j;
+                continue; // 保持 pending
+            };
+            log.info("模板 {s}: 补扫完成 {d} 个地址 ({d}~{d})", .{ self.contract.name, group_addrs.items.len, group_from, cursor });
+            for (group_addrs.items) |addr| {
+                self.markAddressBackfilled(addr);
+            }
+            i = j;
         }
     }
 
-    /// 按 batch_size 分块补扫半开区间 `[from_block, to_block)`。
-    /// 闭区间换算与分块都在 `nextBackfillChunk` 内（含 batch_size==0 保护）。
-    fn backfillRange(self: *Indexer, address: []const u8, from_block: u64, to_block: u64) !void {
-        const one = [_][]const u8{address};
+    /// 按 batch_size 分块补扫半开区间 `[from_block, to_block)`（支持多地址合批与截断推进）。
+    fn backfillAddresses(self: *Indexer, addresses: []const []const u8, from_block: u64, to_block: u64) !void {
         var from = from_block;
         while (nextBackfillChunk(from, self.batch_size, to_block)) |chunk| {
-            try self.syncRangeWithAddresses(&one, chunk[0], chunk[1]);
-            from = chunk[1] + 1;
+            const synced_to = try self.syncRangeWithAddresses(addresses, chunk[0], chunk[1]);
+            if (synced_to < chunk[1]) {
+                _ = self.shrinkBatch();
+            } else {
+                self.noteBatchSuccess();
+            }
+            if (synced_to == std.math.maxInt(u64)) break;
+            from = synced_to + 1;
         }
     }
 
@@ -2048,6 +2449,12 @@ fn rememberLiveLog(self: *Indexer, lg: eth_rpc.Log) void {
 
     /// 处理单条日志：解码、过滤并写入对应事件表
     fn processLog(self: *Indexer, lg: eth_rpc.Log) !void {
+        return self.processLogCore(lg, true, null);
+    }
+
+    /// 日志处理核心实现：`manage_tx == true` 时单条自管事务（实时 WSS / 死信重试 / 降级回退）；
+    /// `manage_tx == false` 时由外层批量事务统一提交或回滚。
+    fn processLogCore(self: *Indexer, lg: eth_rpc.Log, manage_tx: bool, pre_resolved_ts: ?u64) !void {
         // 日志来源地址只归一化这一次，落库/回调/余额追踪共用同一个形态。
         // 模板模式下必须与 `discoverAddress` 落 `template_addresses` 的形态一致（都是小写
         // hex）：`?address=` 与 GraphQL 是精确匹配，同一 clone 若两处大小写不同就永远查不到。
@@ -2104,8 +2511,11 @@ fn rememberLiveLog(self: *Indexer, lg: eth_rpc.Log) void {
                     // 有回调时，事件行和回调里的投影写在同一个事务里。回调返回 false 则整段回滚，
                     // 调用方把原始日志写入 raw_logs，下一轮重试才能再次进入回调。工厂在提交之后
                     // 调用，避免持有写锁再去拿 template_mutex（rollbackTo 的锁序相反）。
-                    const block_ts = if (self.event_callback != null) self.resolveBlockTimestamp(lg.block_number) else 0;
-                    const guard_txn = self.event_callback != null and self.database.backend_type != .rocksdb;
+                    const block_ts = if (self.event_callback != null)
+                        (pre_resolved_ts orelse self.resolveBlockTimestamp(lg.block_number))
+                    else
+                        0;
+                    const guard_txn = manage_tx and self.event_callback != null and self.database.backend_type != .rocksdb;
                     var txn_open = false;
                     if (guard_txn) {
                         try self.database.beginWrite();
@@ -2242,31 +2652,6 @@ fn rememberLiveLog(self: *Indexer, lg: eth_rpc.Log) void {
         }
     }
 
-    /// 存储区块元数据到 blocks 表
-    fn storeBlockMetadata(self: *Indexer, block_number: u64) !void {
-        const block_data = (try self.rpc.getBlockData(block_number)) orelse return;
-        defer {
-            self.alloc.free(block_data.hash);
-            self.alloc.free(block_data.miner);
-            self.alloc.free(block_data.base_fee_per_gas);
-        }
-        try self.database.upsertBlock(.{
-            .chain = self.chain,
-            .block_number = block_data.number,
-            .block_hash = block_data.hash,
-            .timestamp = block_data.timestamp,
-            .miner = block_data.miner,
-            .gas_used = block_data.gas_used,
-            .gas_limit = block_data.gas_limit,
-            .base_fee_per_gas = block_data.base_fee_per_gas,
-            .transaction_count = block_data.transaction_count,
-        });
-        // 顺手喂给事件时间戳缓存（track_blocks 已拉取过，避免重复 RPC）
-        if (self.event_ts_needed) {
-            self.block_ts_cache.put(self.alloc, block_data.number, block_data.timestamp) catch {};
-        }
-    }
-
     /// 检查并创建快照
     fn checkSnapshot(self: *Indexer) !void {
         if (self.snapshot_interval == 0) return;
@@ -2379,6 +2764,14 @@ fn rememberLiveLog(self: *Indexer, lg: eth_rpc.Log) void {
         const reorg_depth = effectiveReorgDepth(self.contract.max_reorg_depth);
         if (reorg_depth == 0) return block_number;
 
+        // 先查本地存储的 hash：没有历史记录直接返回，不白打一次 RPC
+        const local_hash = self.database.getBlockHash(self.stateKey(), block_number) catch |e| {
+            log.warn("读取区块 {d} hash 失败: {any}", .{ block_number, e });
+            return block_number;
+        };
+        defer if (local_hash) |h| self.alloc.free(h);
+        if (local_hash == null) return block_number; // 没有历史记录，无法检测
+
         // 获取 RPC 上的当前 hash
         const rpc_hash = self.rpc.getBlockHash(block_number) catch |e| {
             log.warn("获取区块 {d} hash 失败: {any}", .{ block_number, e });
@@ -2386,14 +2779,6 @@ fn rememberLiveLog(self: *Indexer, lg: eth_rpc.Log) void {
         };
         defer if (rpc_hash) |h| self.alloc.free(h);
         if (rpc_hash == null) return block_number;
-
-        // 获取本地存储的 hash
-        const local_hash = self.database.getBlockHash(self.stateKey(), block_number) catch |e| {
-            log.warn("读取区块 {d} hash 失败: {any}", .{ block_number, e });
-            return block_number;
-        };
-        defer if (local_hash) |h| self.alloc.free(h);
-        if (local_hash == null) return block_number; // 没有历史记录，无法检测
 
         // hash 一致，无重组。节点有时改大小写，按十六进制比较。
         if (std.ascii.eqlIgnoreCase(rpc_hash.?, local_hash.?)) return block_number;
@@ -2404,13 +2789,13 @@ fn rememberLiveLog(self: *Indexer, lg: eth_rpc.Log) void {
         const min_block = if (block_number > reorg_depth) block_number - reorg_depth else 0;
         while (scan_block > min_block) {
             scan_block -= 1;
-            const scan_rpc = self.rpc.getBlockHash(scan_block) catch continue;
-            defer if (scan_rpc) |h| self.alloc.free(h);
-            if (scan_rpc == null) continue;
-
             const scan_local = self.database.getBlockHash(self.stateKey(), scan_block) catch continue;
             defer if (scan_local) |h| self.alloc.free(h);
             if (scan_local == null) continue;
+
+            const scan_rpc = self.rpc.getBlockHash(scan_block) catch continue;
+            defer if (scan_rpc) |h| self.alloc.free(h);
+            if (scan_rpc == null) continue;
 
             if (std.ascii.eqlIgnoreCase(scan_rpc.?, scan_local.?)) {
                 // 找到匹配点，fork_point = scan_block + 1
@@ -3720,4 +4105,378 @@ test "rollbackTo 把仍存活的 clone 地址幂等补回（被回滚吞掉的�
     // 内存集合与 DB 一致
     try std.testing.expectEqual(@as(usize, 1), idx.templateAddressCount());
     try std.testing.expectEqualStrings(live, idx.template_set.all()[0]);
+}
+
+test "RPC 节省：withinReorgWindow / needsTipRefresh / AIMD batch 恢复 / pending 补扫合批" {
+    // 1. withinReorgWindow：远离链尖的历史块与 depth=0 均跳过 reorg RPC
+    try std.testing.expect(!withinReorgWindow(100, 200, 0));
+    try std.testing.expect(!withinReorgWindow(100, 165, 64));
+    try std.testing.expect(withinReorgWindow(100, 164, 64));
+    try std.testing.expect(withinReorgWindow(100, 100, 64));
+    try std.testing.expect(withinReorgWindow(std.math.maxInt(u64), std.math.maxInt(u64), 64));
+
+    // 2. needsTipRefresh：追赶已知历史区间时不重复打 eth_blockNumber
+    try std.testing.expect(needsTipRefresh(false, 10, 1000, 0));
+    try std.testing.expect(!needsTipRefresh(true, 10, 1000, 0));
+    try std.testing.expect(!needsTipRefresh(true, 1000, 1000, 0));
+    try std.testing.expect(needsTipRefresh(true, 1001, 1000, 0));
+    try std.testing.expect(!needsTipRefresh(true, 50, 500, 100));
+
+    // 3. AIMD 批次恢复：连续成功 batch_grow_streak 次后温和恢复，不超过上限
+    var b: u64 = 10;
+    var streak: u32 = 0;
+    for (0..batch_grow_streak - 1) |_| {
+        const step = nextBatchAfterSuccess(b, 100, streak);
+        try std.testing.expectEqual(@as(u64, 10), step.batch);
+        b = step.batch;
+        streak = step.streak;
+    }
+    const grown1 = nextBatchAfterSuccess(b, 100, streak);
+    try std.testing.expectEqual(@as(u64, 15), grown1.batch);
+    try std.testing.expectEqual(@as(u32, 0), grown1.streak);
+
+    // 最小值 1 也能恢复到 2，且不超过 max_batch
+    const from_one = nextBatchAfterSuccess(1, 100, batch_grow_streak - 1);
+    try std.testing.expectEqual(@as(u64, 2), from_one.batch);
+    const capped = nextBatchAfterSuccess(80, 100, batch_grow_streak - 1);
+    try std.testing.expectEqual(@as(u64, 100), capped.batch);
+    const disabled = nextBatchAfterSuccess(10, 0, batch_grow_streak - 1);
+    try std.testing.expectEqual(@as(u64, 10), disabled.batch);
+
+    // 4. 模板 pending 补扫合批条件
+    try std.testing.expect(canMergePendingBackfill(100, 1, 150, 200, 500));
+    try std.testing.expect(!canMergePendingBackfill(100, 200, 100, 200, 500));
+    try std.testing.expect(!canMergePendingBackfill(100, 1, 601, 200, 500));
+    try std.testing.expect(!canMergePendingBackfill(100, 1, 99, 200, 500));
+}
+
+test "RPC 节省：历史块跳过 getBlockHash、同链复用 blocks 表 hash、无本地 hash 跳过 reorg RPC" {
+    const alloc = std.testing.allocator;
+    const db_cfg = config.DatabaseConfig{
+        .db_type = "sqlite",
+        .db_name = ":memory:",
+        .wal_mode = false,
+        .busy_timeout_ms = 1000,
+        .max_connections = 1,
+    };
+    var database = try db.Client.init(alloc, &db_cfg);
+    defer database.deinit();
+    try database.migrate();
+
+    const rpc_cfg = config.RpcConfig{
+        .url = "",
+        .retry_count = 0,
+        .retry_delay_ms = 1,
+        .request_timeout_ms = 0,
+        .max_concurrent = 1,
+    };
+    var rpc = eth_rpc.Client.init(alloc, undefined, &rpc_cfg);
+    const contract = config.ContractConfig{
+        .name = "token",
+        .address = "0x1111111111111111111111111111111111111111",
+        .abi_path = "",
+        .events = &.{},
+        .from_block = 1,
+        .start_block = null,
+        .poll_interval_ms = null,
+        .max_reorg_depth = 64,
+        .block_batch_size = 500,
+        .filters = &.{},
+    };
+    var idx = testIndexerWithDb(alloc, &database, &rpc, &contract);
+    defer idx.deinit();
+    idx.chain = "ethereum";
+    idx.max_batch_size = 500;
+
+    // 1. 历史块（远低于 tip - 64）不触发任何 RPC，也不写 block_hashes
+    idx.recordBlockAfterSync(100, 10_000);
+    try std.testing.expectEqual(@as(u64, 0), rpc.total_requests.load(.monotonic));
+    try std.testing.expect((try database.getBlockHash(idx.stateKey(), 100)) == null);
+
+    // 2. 在 reorg 窗口内，若同链 blocks 表已有该块 hash，直接复用、零 RPC
+    try database.upsertBlock(.{
+        .chain = "ethereum",
+        .block_number = 9_990,
+        .block_hash = "0xsharedhash9990",
+        .timestamp = 1700009990,
+        .miner = "0x0",
+        .gas_used = 1,
+        .gas_limit = 2,
+        .base_fee_per_gas = "0x0",
+        .transaction_count = 0,
+    });
+    idx.recordBlockAfterSync(9_990, 10_000);
+    try std.testing.expectEqual(@as(u64, 0), rpc.total_requests.load(.monotonic));
+    const saved = (try database.getBlockHash(idx.stateKey(), 9_990)) orelse return error.TestUnexpectedResult;
+    defer alloc.free(saved);
+    try std.testing.expectEqualStrings("0xsharedhash9990", saved);
+
+    // 3. detectAndHandleReorg 在本地无 hash 记录时短路，不打 RPC
+    const fork = try idx.detectAndHandleReorg(9_950);
+    try std.testing.expectEqual(@as(u64, 9_950), fork);
+    try std.testing.expectEqual(@as(u64, 0), rpc.total_requests.load(.monotonic));
+
+    // 4. shrinkBatch 重置 streak，连续成功后自动恢复 batch_size
+    try std.testing.expect(idx.shrinkBatch());
+    try std.testing.expectEqual(@as(u64, 50), idx.batch_size);
+    for (0..batch_grow_streak) |_| idx.noteBatchSuccess();
+    try std.testing.expectEqual(@as(u64, 75), idx.batch_size);
+}
+
+test "end_block 上限判定与有效上界合并" {
+    // 1. reachedEndBlock：闭区间语义（cursor == end_block 尚未扫完，cursor > end_block 才停止）
+    try std.testing.expect(!reachedEndBlock(0, null));
+    try std.testing.expect(!reachedEndBlock(999_999, null));
+
+    try std.testing.expect(!reachedEndBlock(0, 0));
+    try std.testing.expect(reachedEndBlock(1, 0));
+
+    try std.testing.expect(!reachedEndBlock(99, 100));
+    try std.testing.expect(!reachedEndBlock(100, 100));
+    try std.testing.expect(reachedEndBlock(101, 100));
+
+    // 2. effectiveUpperBound：合并 end_block 与 replay_limit
+    try std.testing.expectEqual(@as(?u64, null), effectiveUpperBound(null, 0));
+    try std.testing.expectEqual(@as(?u64, 500), effectiveUpperBound(null, 500));
+    try std.testing.expectEqual(@as(?u64, 100), effectiveUpperBound(100, 0));
+    try std.testing.expectEqual(@as(?u64, 50), effectiveUpperBound(100, 50));
+    try std.testing.expectEqual(@as(?u64, 100), effectiveUpperBound(100, 200));
+    try std.testing.expectEqual(@as(?u64, 0), effectiveUpperBound(0, 10));
+}
+
+test "monotonicTip 防止滞后 RPC 倒退链尖" {
+    // 冷启动或重组重置（tip_known == false）：无条件采用新 tip
+    try std.testing.expectEqual(@as(u64, 0), monotonicTip(false, 0, 0));
+    try std.testing.expectEqual(@as(u64, 500), monotonicTip(false, 1000, 500));
+
+    // 正常推进与持平
+    try std.testing.expectEqual(@as(u64, 1000), monotonicTip(true, 1000, 1000));
+    try std.testing.expectEqual(@as(u64, 1005), monotonicTip(true, 1000, 1005));
+
+    // 滞后节点返回更低块号：保留原链尖
+    try std.testing.expectEqual(@as(u64, 1000), monotonicTip(true, 1000, 999));
+    try std.testing.expectEqual(@as(u64, 1000), monotonicTip(true, 1000, 0));
+}
+
+test "processFetchedLogs 批量事务提交：多条日志按序落库并触发回调" {
+    const alloc = std.testing.allocator;
+    const db_cfg = db.DatabaseConfig{
+        .db_type = "sqlite",
+        .db_name = ":memory:",
+        .wal_mode = false,
+        .busy_timeout_ms = 5000,
+        .max_connections = 4,
+    };
+    var database = try db.Client.init(alloc, &db_cfg);
+    defer database.deinit();
+    try database.migrate();
+    _ = try database.ponderExec(
+        "CREATE TABLE proj_batch (id INTEGER PRIMARY KEY AUTOINCREMENT, block_number INTEGER NOT NULL, log_index INTEGER NOT NULL);",
+        &.{},
+    );
+
+    var rpc_cfg = config.RpcConfig{ .url = "", .retry_count = 0, .retry_delay_ms = 0, .request_timeout_ms = 0, .max_concurrent = 0 };
+    var rpc = eth_rpc.Client.init(alloc, undefined, &rpc_cfg);
+    defer rpc.deinit();
+
+    const contract = config.ContractConfig{
+        .name = "curve",
+        .address = "0xSINGLE",
+        .abi_path = "",
+        .from_block = 0,
+        .events = &.{"CurveCreated"},
+        .start_block = null,
+        .block_batch_size = null,
+        .poll_interval_ms = null,
+        .max_reorg_depth = null,
+        .filters = &.{},
+    };
+    const inputs = try alloc.alloc(abi.AbiEventInput, 1);
+    inputs[0] = .{ .name = try alloc.dupe(u8, "curve"), .type = try alloc.dupe(u8, "uint256"), .indexed = false };
+    const events = try alloc.alloc(abi.AbiEvent, 1);
+    events[0] = .{ .name = try alloc.dupe(u8, "CurveCreated"), .inputs = inputs, .signature = std.mem.zeroes([32]u8) };
+    var ac = abi.AbiContract{ .events = events, .functions = try alloc.alloc(abi.AbiFunction, 0) };
+    try database.autoMigrateContract("curve", &ac, &.{"CurveCreated"}, "0xSINGLE");
+
+    var idx = testIndexerWithDb(alloc, &database, &rpc, &contract);
+    defer idx.deinit();
+    idx.abi_contract = ac;
+
+    const OrderRec = struct { block: u64, log_idx: u64 };
+    var seen: [8]OrderRec = undefined;
+    var seen_len: usize = 0;
+
+    const Ctx = struct {
+        database: *db.Client,
+        seen: *[8]OrderRec,
+        seen_len: *usize,
+        fn cb(
+            ctx: ?*anyopaque,
+            _: []const u8,
+            _: []const u8,
+            _: []const db.DecodedField,
+            block_number: u64,
+            _: u64,
+            _: []const u8,
+            _: []const u8,
+            log_index: u64,
+        ) bool {
+            const self_ptr: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self_ptr.seen_len.* < self_ptr.seen.len) {
+                self_ptr.seen[self_ptr.seen_len.*] = .{ .block = block_number, .log_idx = log_index };
+                self_ptr.seen_len.* += 1;
+            }
+            _ = self_ptr.database.ponderExec(
+                "INSERT INTO proj_batch (block_number, log_index) VALUES (?, ?);",
+                &.{ .{ .integer = @intCast(block_number) }, .{ .integer = @intCast(log_index) } },
+            ) catch return false;
+            return true;
+        }
+    };
+    var ctx = Ctx{ .database = &database, .seen = &seen, .seen_len = &seen_len };
+    idx.setEventCallback(&ctx, Ctx.cb);
+
+    var topic0_buf: [66]u8 = undefined;
+    @memset(&topic0_buf, '0');
+    topic0_buf[0] = '0';
+    topic0_buf[1] = 'x';
+    var data_buf: [66]u8 = undefined;
+    @memset(&data_buf, '0');
+    data_buf[0] = '0';
+    data_buf[1] = 'x';
+    data_buf[65] = '1';
+    var topics = [_][]const u8{&topic0_buf};
+
+    // 故意乱序输入，验证排序 + 单事务批量提交 + 回调顺序
+    var logs = [_]eth_rpc.Log{
+        .{ .address = "0xSINGLE", .topics = &topics, .data = &data_buf, .block_number = 12, .transaction_hash = "0xtx3", .log_index = 0 },
+        .{ .address = "0xSINGLE", .topics = &topics, .data = &data_buf, .block_number = 10, .transaction_hash = "0xtx2", .log_index = 1 },
+        .{ .address = "0xSINGLE", .topics = &topics, .data = &data_buf, .block_number = 10, .transaction_hash = "0xtx1", .log_index = 0 },
+    };
+    try idx.processFetchedLogs(&logs);
+
+    try std.testing.expectEqual(@as(usize, 3), seen_len);
+    try std.testing.expectEqual(OrderRec{ .block = 10, .log_idx = 0 }, seen[0]);
+    try std.testing.expectEqual(OrderRec{ .block = 10, .log_idx = 1 }, seen[1]);
+    try std.testing.expectEqual(OrderRec{ .block = 12, .log_idx = 0 }, seen[2]);
+
+    const evt_rows = try database.ponderQuery("SELECT COUNT(*) AS n FROM event_curve_CurveCreated;", &.{});
+    defer database.freeQueryRows(evt_rows);
+    try std.testing.expectEqual(@as(i64, 3), evt_rows[0].values[0].integer);
+
+    const proj_rows = try database.ponderQuery("SELECT COUNT(*) AS n FROM proj_batch;", &.{});
+    defer database.freeQueryRows(proj_rows);
+    try std.testing.expectEqual(@as(i64, 3), proj_rows[0].values[0].integer);
+
+    const raw_rows = try database.ponderQuery("SELECT COUNT(*) AS n FROM raw_logs;", &.{});
+    defer database.freeQueryRows(raw_rows);
+    try std.testing.expectEqual(@as(i64, 0), raw_rows[0].values[0].integer);
+}
+
+test "processFetchedLogs 批量事务失败回滚后降级逐条提交并记录死信" {
+    const alloc = std.testing.allocator;
+    const db_cfg = db.DatabaseConfig{
+        .db_type = "sqlite",
+        .db_name = ":memory:",
+        .wal_mode = false,
+        .busy_timeout_ms = 5000,
+        .max_connections = 4,
+    };
+    var database = try db.Client.init(alloc, &db_cfg);
+    defer database.deinit();
+    try database.migrate();
+    _ = try database.ponderExec(
+        "CREATE TABLE proj_fallback (id INTEGER PRIMARY KEY AUTOINCREMENT, block_number INTEGER NOT NULL);",
+        &.{},
+    );
+
+    var rpc_cfg = config.RpcConfig{ .url = "", .retry_count = 0, .retry_delay_ms = 0, .request_timeout_ms = 0, .max_concurrent = 0 };
+    var rpc = eth_rpc.Client.init(alloc, undefined, &rpc_cfg);
+    defer rpc.deinit();
+
+    const contract = config.ContractConfig{
+        .name = "curve",
+        .address = "0xSINGLE",
+        .abi_path = "",
+        .from_block = 0,
+        .events = &.{"CurveCreated"},
+        .start_block = null,
+        .block_batch_size = null,
+        .poll_interval_ms = null,
+        .max_reorg_depth = null,
+        .filters = &.{},
+    };
+    const inputs = try alloc.alloc(abi.AbiEventInput, 1);
+    inputs[0] = .{ .name = try alloc.dupe(u8, "curve"), .type = try alloc.dupe(u8, "uint256"), .indexed = false };
+    const events = try alloc.alloc(abi.AbiEvent, 1);
+    events[0] = .{ .name = try alloc.dupe(u8, "CurveCreated"), .inputs = inputs, .signature = std.mem.zeroes([32]u8) };
+    var ac = abi.AbiContract{ .events = events, .functions = try alloc.alloc(abi.AbiFunction, 0) };
+    try database.autoMigrateContract("curve", &ac, &.{"CurveCreated"}, "0xSINGLE");
+
+    var idx = testIndexerWithDb(alloc, &database, &rpc, &contract);
+    defer idx.deinit();
+    idx.abi_contract = ac;
+
+    const Ctx = struct {
+        database: *db.Client,
+        fn cb(
+            ctx: ?*anyopaque,
+            _: []const u8,
+            _: []const u8,
+            _: []const db.DecodedField,
+            block_number: u64,
+            _: u64,
+            _: []const u8,
+            _: []const u8,
+            _: u64,
+        ) bool {
+            const self_ptr: *@This() = @ptrCast(@alignCast(ctx.?));
+            _ = self_ptr.database.ponderExec(
+                "INSERT INTO proj_fallback (block_number) VALUES (?);",
+                &.{.{ .integer = @intCast(block_number) }},
+            ) catch return false;
+            // 第 2 条日志（block 11）固定失败，触发整批回滚并降级逐条处理
+            return block_number != 11;
+        }
+    };
+    var ctx = Ctx{ .database = &database };
+    idx.setEventCallback(&ctx, Ctx.cb);
+
+    var topic0_buf: [66]u8 = undefined;
+    @memset(&topic0_buf, '0');
+    topic0_buf[0] = '0';
+    topic0_buf[1] = 'x';
+    var data_buf: [66]u8 = undefined;
+    @memset(&data_buf, '0');
+    data_buf[0] = '0';
+    data_buf[1] = 'x';
+    data_buf[65] = '2';
+    var topics = [_][]const u8{&topic0_buf};
+
+    var logs = [_]eth_rpc.Log{
+        .{ .address = "0xSINGLE", .topics = &topics, .data = &data_buf, .block_number = 10, .transaction_hash = "0xtx1", .log_index = 0 },
+        .{ .address = "0xSINGLE", .topics = &topics, .data = &data_buf, .block_number = 11, .transaction_hash = "0xtx2", .log_index = 0 },
+        .{ .address = "0xSINGLE", .topics = &topics, .data = &data_buf, .block_number = 12, .transaction_hash = "0xtx3", .log_index = 0 },
+    };
+    try idx.processFetchedLogs(&logs);
+
+    // 第 1、3 条日志通过逐条回退成功提交，第 2 条被回滚且不残留在事件表与投影表
+    const evt_rows = try database.ponderQuery("SELECT block_number FROM event_curve_CurveCreated ORDER BY block_number;", &.{});
+    defer database.freeQueryRows(evt_rows);
+    try std.testing.expectEqual(@as(usize, 2), evt_rows.len);
+    try std.testing.expectEqual(@as(i64, 10), evt_rows[0].values[0].integer);
+    try std.testing.expectEqual(@as(i64, 12), evt_rows[1].values[0].integer);
+
+    const proj_rows = try database.ponderQuery("SELECT block_number FROM proj_fallback ORDER BY block_number;", &.{});
+    defer database.freeQueryRows(proj_rows);
+    try std.testing.expectEqual(@as(usize, 2), proj_rows.len);
+    try std.testing.expectEqual(@as(i64, 10), proj_rows[0].values[0].integer);
+    try std.testing.expectEqual(@as(i64, 12), proj_rows[1].values[0].integer);
+
+    // 第 2 条日志进入 raw_logs 死信队列
+    const raw_rows = try database.ponderQuery("SELECT block_number, tx_hash FROM raw_logs;", &.{});
+    defer database.freeQueryRows(raw_rows);
+    try std.testing.expectEqual(@as(usize, 1), raw_rows.len);
+    try std.testing.expectEqual(@as(i64, 11), raw_rows[0].values[0].integer);
+    try std.testing.expectEqualStrings("0xtx2", raw_rows[0].values[1].text);
 }

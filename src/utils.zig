@@ -86,6 +86,26 @@ pub fn isValidAddress(addr: []const u8) bool {
     return true;
 }
 
+/// 脱敏 RPC / HTTP URL 中的认证信息、路径型 API Key 与查询参数，仅保留 scheme://host[:port]（路径非空时替换为 /***）。
+pub fn redactUrl(alloc: std.mem.Allocator, url: []const u8) ![]u8 {
+    const scheme_sep = std.mem.indexOf(u8, url, "://") orelse {
+        return try alloc.dupe(u8, "***");
+    };
+    const after_scheme = url[scheme_sep + 3 ..];
+    const path_start = std.mem.indexOfAny(u8, after_scheme, "/?#") orelse after_scheme.len;
+    const authority = after_scheme[0..path_start];
+    const host_part = if (std.mem.lastIndexOfScalar(u8, authority, '@')) |at|
+        authority[at + 1 ..]
+    else
+        authority;
+    const rest = after_scheme[path_start..];
+    const has_sensitive_tail = rest.len > 1 or (rest.len == 1 and rest[0] != '/');
+    if (has_sensitive_tail) {
+        return try std.fmt.allocPrint(alloc, "{s}://{s}/***", .{ url[0..scheme_sep], host_part });
+    }
+    return try std.fmt.allocPrint(alloc, "{s}://{s}{s}", .{ url[0..scheme_sep], host_part, rest });
+}
+
 /// 计算 keccak256 哈希（简化占位，实际需要 SHA3-256）
 pub fn keccak256(data: []const u8, out: *[32]u8) void {
     // 以太坊使用 Keccak-256（分隔符 0x01），不是 NIST SHA3-256（分隔符 0x06）
@@ -111,4 +131,23 @@ test "toChecksumAddress EIP-55" {
     const checksummed = try toChecksumAddress(alloc, "0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed");
     defer alloc.free(checksummed);
     try std.testing.expectEqualStrings("0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed", checksummed);
+}
+
+test "redactUrl 脱敏路径 API Key、查询参数与 userinfo" {
+    const alloc = std.testing.allocator;
+    {
+        const s = try redactUrl(alloc, "https://eth-mainnet.g.alchemy.com/v2/secret_key_12345");
+        defer alloc.free(s);
+        try std.testing.expectEqualStrings("https://eth-mainnet.g.alchemy.com/***", s);
+    }
+    {
+        const s = try redactUrl(alloc, "https://user:pass@rpc.example.com:8545/?apiKey=secret");
+        defer alloc.free(s);
+        try std.testing.expectEqualStrings("https://rpc.example.com:8545/***", s);
+    }
+    {
+        const s = try redactUrl(alloc, "http://127.0.0.1:8545");
+        defer alloc.free(s);
+        try std.testing.expectEqualStrings("http://127.0.0.1:8545", s);
+    }
 }

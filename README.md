@@ -1,12 +1,12 @@
 # zponder
 
-EVM event indexer written in Zig 0.17.0. `zponder` indexes contract logs into SQLite, PostgreSQL, or RocksDB, runs QuickJS event handlers (`ponder.on`, `ponder.db`, `ponder.http`), and serves REST, GraphQL, and Server-Sent Events (SSE) from a single binary.
+EVM event indexer written in Zig 0.17.1. `zponder` indexes contract logs into SQLite, PostgreSQL, or RocksDB, runs QuickJS event handlers (`ponder.on`, `ponder.db`, `ponder.http`), and serves REST, GraphQL, and Server-Sent Events (SSE) from a single binary.
 
 [![Release](https://img.shields.io/github/v/release/chy3xyz/zponder)](https://github.com/chy3xyz/zponder/releases)
 [![License: MIT](https://img.shields.io/github/license/chy3xyz/zponder)](LICENSE)
 [![CI](https://img.shields.io/github/actions/workflow/status/chy3xyz/zponder/test.yml)](https://github.com/chy3xyz/zponder/actions)
 [![Docs](https://img.shields.io/badge/docs-chy3xyz.github.io%2Fzponder-0f766e)](https://chy3xyz.github.io/zponder/)
-[![Zig](https://img.shields.io/badge/Zig-0.17.0-f7a41d?logo=zig&logoColor=white)](https://ziglang.org)
+[![Zig](https://img.shields.io/badge/Zig-0.17.1-f7a41d?logo=zig&logoColor=white)](https://ziglang.org)
 
 ## Capabilities
 

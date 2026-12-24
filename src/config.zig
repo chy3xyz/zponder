@@ -22,6 +22,7 @@ pub const ContractConfig = struct {
     events: []const []const u8,
     from_block: u64,
     start_block: ?u64,
+    end_block: ?u64 = null,
     poll_interval_ms: ?u32,
     max_reorg_depth: ?u32,
     block_batch_size: ?u32,
@@ -182,6 +183,7 @@ pub const TemplateConfig = struct {
     discovery_event: []const u8,
     discovery_address_field: []const u8,
     from_block: u64,
+    end_block: ?u64 = null,
     poll_interval_ms: ?u32,
     block_batch_size: ?u32,
     filters: []const EventFilter = &.{},
@@ -248,6 +250,22 @@ pub const QueryConfig = struct {
     }
 };
 
+pub const BlockIntervalConfig = struct {
+    name: []const u8,
+    interval: u64,
+    from_block: u64,
+    end_block: ?u64 = null,
+    poll_interval_ms: ?u32 = null,
+    /// 空字符串：用唯一那条链，或多链时的第一条。非空则必须等于某条 ChainConfig.name。
+    chain: []const u8 = "",
+
+    fn deinit(self: *const BlockIntervalConfig, alloc: std.mem.Allocator) void {
+        alloc.free(self.name);
+        // 默认值是静态空串，不能 free；只有解析到非空 chain 时才是堆内存。
+        if (self.chain.len > 0) alloc.free(self.chain);
+    }
+};
+
 pub const Config = struct {
     alloc: std.mem.Allocator,
     global: GlobalConfig,
@@ -261,6 +279,7 @@ pub const Config = struct {
     dashboards: []const DashboardConfig,
     factories: []const FactoryConfig,
     templates: []const TemplateConfig,
+    blocks: []const BlockIntervalConfig = &.{},
 
     pub fn deinit(self: *Config, alloc: std.mem.Allocator) void {
         alloc.free(self.global.log_level);
@@ -299,6 +318,10 @@ pub const Config = struct {
         alloc.free(self.factories);
         for (self.templates) |*t| t.deinit(alloc);
         alloc.free(self.templates);
+        if (self.blocks.len > 0) {
+            for (self.blocks) |*b| b.deinit(alloc);
+            alloc.free(self.blocks);
+        }
     }
 };
 
@@ -650,6 +673,12 @@ pub fn loadFromString(alloc: std.mem.Allocator, content: []const u8) !Config {
         chains.deinit(alloc);
     }
 
+    var blocks: std.ArrayList(BlockIntervalConfig) = .empty;
+    errdefer {
+        for (blocks.items) |*b| b.deinit(alloc);
+        blocks.deinit(alloc);
+    }
+
     const Section = enum {
         none,
         global,
@@ -664,6 +693,7 @@ pub fn loadFromString(alloc: std.mem.Allocator, content: []const u8) !Config {
         dashboard_widgets,
         factories,
         templates,
+        blocks,
     };
     var section: Section = .none;
     var current_contract: ?ContractConfig = null;
@@ -674,6 +704,7 @@ pub fn loadFromString(alloc: std.mem.Allocator, content: []const u8) !Config {
     var current_widgets: std.ArrayList(WidgetConfig) = .empty;
     var current_factory: ?FactoryConfig = null;
     var current_template: ?TemplateConfig = null;
+    var current_block: ?BlockIntervalConfig = null;
 
     // 解析中途出错（数字非法、数组括号不配对……）时，"正在拼装"的这一节还没被
     // append 进上面的列表，任何 errdefer 都够不着它——此前会整份泄漏。
@@ -684,6 +715,7 @@ pub fn loadFromString(alloc: std.mem.Allocator, content: []const u8) !Config {
         if (current_query) |*cq| cq.deinit(alloc);
         if (current_factory) |*cf| cf.deinit(alloc);
         if (current_template) |*ct| ct.deinit(alloc);
+        if (current_block) |*cb| cb.deinit(alloc);
         if (current_widget) |*cw| cw.deinit(alloc);
         for (current_widgets.items) |*cw| cw.deinit(alloc);
         current_widgets.deinit(alloc);
@@ -708,6 +740,10 @@ pub fn loadFromString(alloc: std.mem.Allocator, content: []const u8) !Config {
             if (current_template) |ct| {
                 try templates.append(alloc, ct);
                 current_template = null;
+            }
+            if (current_block) |cb| {
+                try blocks.append(alloc, cb);
+                current_block = null;
             }
             if (current_contract) |cc| {
                 try contracts.append(alloc, cc);
@@ -827,10 +863,21 @@ pub fn loadFromString(alloc: std.mem.Allocator, content: []const u8) !Config {
                     .discovery_event = try alloc.dupe(u8, ""),
                     .discovery_address_field = try alloc.dupe(u8, ""),
                     .from_block = 0,
+                    .end_block = null,
                     .poll_interval_ms = null,
                     .block_batch_size = null,
                     .filters = &.{},
                     .max_addresses_per_request = null,
+                };
+            } else if (std.mem.eql(u8, section_name, "blocks")) {
+                section = .blocks;
+                current_block = BlockIntervalConfig{
+                    .name = try alloc.dupe(u8, ""),
+                    .interval = 0,
+                    .from_block = 0,
+                    .end_block = null,
+                    .poll_interval_ms = null,
+                    .chain = "",
                 };
             } else {
                 section = .none;
@@ -902,6 +949,8 @@ pub fn loadFromString(alloc: std.mem.Allocator, content: []const u8) !Config {
                 ct.discovery_address_field = try unquote(alloc, value);
             } else if (std.mem.eql(u8, key, "from_block")) {
                 ct.from_block = try parseU64(value);
+            } else if (std.mem.eql(u8, key, "end_block")) {
+                ct.end_block = try parseU64(value);
             } else if (std.mem.eql(u8, key, "filters")) {
                 ct.filters = try parseFilters(alloc, value);
             } else if (std.mem.eql(u8, key, "poll_interval_ms")) {
@@ -910,6 +959,32 @@ pub fn loadFromString(alloc: std.mem.Allocator, content: []const u8) !Config {
                 ct.block_batch_size = try parseU32(value);
             } else if (std.mem.eql(u8, key, "max_addresses_per_request")) {
                 ct.max_addresses_per_request = try parseU32(value);
+            }
+            continue;
+        }
+
+        if (current_block) |*cb| {
+            if (std.mem.eql(u8, key, "name")) {
+                const next = try unquote(alloc, value);
+                if (cb.name.len > 0) alloc.free(cb.name);
+                cb.name = next;
+            } else if (std.mem.eql(u8, key, "interval")) {
+                cb.interval = try parseU64(value);
+            } else if (std.mem.eql(u8, key, "from_block")) {
+                cb.from_block = try parseU64(value);
+            } else if (std.mem.eql(u8, key, "end_block")) {
+                cb.end_block = try parseU64(value);
+            } else if (std.mem.eql(u8, key, "poll_interval_ms")) {
+                cb.poll_interval_ms = try parseU32(value);
+            } else if (std.mem.eql(u8, key, "chain")) {
+                const next = try unquote(alloc, value);
+                if (cb.chain.len > 0) alloc.free(cb.chain);
+                if (next.len == 0) {
+                    alloc.free(next);
+                    cb.chain = "";
+                } else {
+                    cb.chain = next;
+                }
             }
             continue;
         }
@@ -926,6 +1001,8 @@ pub fn loadFromString(alloc: std.mem.Allocator, content: []const u8) !Config {
                 cc.abi_path = try unquote(alloc, value);
             } else if (std.mem.eql(u8, key, "from_block")) {
                 cc.from_block = try parseU64(value);
+            } else if (std.mem.eql(u8, key, "end_block")) {
+                cc.end_block = try parseU64(value);
             } else if (std.mem.eql(u8, key, "events")) {
                 cc.events = try parseEvents(alloc, value);
             } else if (std.mem.eql(u8, key, "filters")) {
@@ -1152,6 +1229,11 @@ pub fn loadFromString(alloc: std.mem.Allocator, content: []const u8) !Config {
     }
     if (current_template) |ct| {
         try templates.append(alloc, ct);
+        current_template = null;
+    }
+    if (current_block) |cb| {
+        try blocks.append(alloc, cb);
+        current_block = null;
     }
     if (current_contract) |cc| {
         try contracts.append(alloc, cc);
@@ -1213,6 +1295,8 @@ pub fn loadFromString(alloc: std.mem.Allocator, content: []const u8) !Config {
     }
     templates.deinit(alloc);
 
+    const final_blocks = try blocks.toOwnedSlice(alloc);
+
     const cfg = Config{
         .alloc = alloc,
         .global = global,
@@ -1226,15 +1310,16 @@ pub fn loadFromString(alloc: std.mem.Allocator, content: []const u8) !Config {
         .dashboards = final_dashboards,
         .factories = final_factories,
         .templates = final_templates,
+        .blocks = final_blocks,
     };
 
     return cfg;
 }
 
-/// 实体闸门：至少一个 [[contracts]] / [[factories]] / [[templates]] 才构成可索引配置。
+/// 实体闸门：至少一个 [[contracts]] / [[factories]] / [[templates]] / [[blocks]] 才构成可索引配置。
 /// 携转约束 3：只配 [[templates]] 的配置此前被误判为"没有任何实体"。
 fn hasIndexableEntity(cfg: *const Config) bool {
-    return cfg.contracts.len > 0 or cfg.factories.len > 0 or cfg.templates.len > 0;
+    return cfg.contracts.len > 0 or cfg.factories.len > 0 or cfg.templates.len > 0 or cfg.blocks.len > 0;
 }
 
 fn hasFactoryNamed(cfg: *const Config, name: []const u8) bool {
@@ -1352,6 +1437,12 @@ pub fn validate(cfg: *const Config) !void {
         if (contract.abi_path.len == 0 and cfg.global.etherscan_api_key.len == 0) {
             log.err("配置错误: 合约 {s} 缺少 abi_path 且未配置 etherscan_api_key 进行自动获取", .{contract.name});
             errors += 1;
+        }
+        if (contract.end_block) |eb| {
+            if (eb < contract.from_block) {
+                log.err("配置错误: 合约 {s} 的 end_block ({d}) 不能小于 from_block ({d})", .{ contract.name, eb, contract.from_block });
+                errors += 1;
+            }
         }
         // events 为空时自动索引 ABI 中所有事件（不再报错）
     }
@@ -1489,13 +1580,71 @@ pub fn validate(cfg: *const Config) !void {
                 errors += 1;
             }
         }
+        if (t.end_block) |eb| {
+            if (eb < t.from_block) {
+                log.err("配置错误: 模板 {s} 的 end_block ({d}) 不能小于 from_block ({d})", .{ t.name, eb, t.from_block });
+                errors += 1;
+            }
+        }
+    }
+
+    for (cfg.blocks, 0..) |b, bi| {
+        if (b.name.len == 0) {
+            log.err("配置错误: 区块间隔配置名不能为空", .{});
+            errors += 1;
+        } else {
+            for (cfg.blocks[0..bi]) |prev| {
+                if (prev.name.len > 0 and std.mem.eql(u8, prev.name, b.name)) {
+                    log.err("配置错误: 区块间隔配置名 '{s}' 重复", .{b.name});
+                    errors += 1;
+                    break;
+                }
+            }
+            for (cfg.contracts) |c| {
+                if (std.mem.eql(u8, c.name, b.name)) {
+                    log.err("配置错误: 区块间隔配置名 '{s}' 与 [[contracts]] 中的合约名重复", .{b.name});
+                    errors += 1;
+                    break;
+                }
+            }
+            for (cfg.templates) |t| {
+                if (std.mem.eql(u8, t.name, b.name)) {
+                    log.err("配置错误: 区块间隔配置名 '{s}' 与 [[templates]] 中的模板名重复", .{b.name});
+                    errors += 1;
+                    break;
+                }
+            }
+        }
+        if (b.interval < 1) {
+            log.err("配置错误: 区块间隔配置 {s} 的 interval 必须 >= 1", .{b.name});
+            errors += 1;
+        }
+        if (b.end_block) |eb| {
+            if (eb < b.from_block) {
+                log.err("配置错误: 区块间隔配置 {s} 的 end_block ({d}) 不能小于 from_block ({d})", .{ b.name, eb, b.from_block });
+                errors += 1;
+            }
+        }
+        if (b.chain.len > 0) {
+            var known = false;
+            for (cfg.chains) |ch| {
+                if (std.mem.eql(u8, ch.name, b.chain)) {
+                    known = true;
+                    break;
+                }
+            }
+            if (!known) {
+                log.err("配置错误: 区块间隔配置 {s} 的 chain '{s}' 未在链配置中定义", .{ b.name, b.chain });
+                errors += 1;
+            }
+        }
     }
 
     if (errors > 0) {
         return error.InvalidConfig;
     }
 
-    log.info("配置验证通过: {d} 个合约, {d} 个工厂, {d} 个模板, {d} 个自定义查询", .{ cfg.contracts.len, cfg.factories.len, cfg.templates.len, cfg.queries.len });
+    log.info("配置验证通过: {d} 个合约, {d} 个工厂, {d} 个模板, {d} 个区块间隔, {d} 个自定义查询", .{ cfg.contracts.len, cfg.factories.len, cfg.templates.len, cfg.blocks.len, cfg.queries.len });
 }
 
 // ============================================================================
@@ -2531,4 +2680,263 @@ test "config validate: 模板名不得与合约名重复（事件表前缀冲突
     defer clash.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), clash.contracts.len);
     try std.testing.expectError(error.InvalidConfig, validate(&clash));
+}
+
+test "config contracts & templates 解析与校验 end_block" {
+    const alloc = std.testing.allocator;
+
+    // 1) contracts: end_block 缺省 null，设置且 >= from_block 通过，== from_block 也通过
+    {
+        const toml =
+            \\[rpc]
+            \\url = "https://rpc.example.com"
+            \\
+            \\[[contracts]]
+            \\name = "open_ended"
+            \\address = "0x1111111111111111111111111111111111111111"
+            \\abi_path = "./a.abi"
+            \\from_block = 100
+            \\events = ["Transfer"]
+            \\
+            \\[[contracts]]
+            \\name = "bounded"
+            \\address = "0x2222222222222222222222222222222222222222"
+            \\abi_path = "./b.abi"
+            \\from_block = 100
+            \\end_block = 200
+            \\events = ["Transfer"]
+            \\
+            \\[[contracts]]
+            \\name = "single_block"
+            \\address = "0x3333333333333333333333333333333333333333"
+            \\abi_path = "./c.abi"
+            \\from_block = 150
+            \\end_block = 150
+            \\events = ["Transfer"]
+        ;
+        var cfg = try loadFromString(alloc, toml);
+        defer cfg.deinit(alloc);
+        try validate(&cfg);
+        try std.testing.expect(cfg.contracts[0].end_block == null);
+        try std.testing.expectEqual(@as(?u64, 200), cfg.contracts[1].end_block);
+        try std.testing.expectEqual(@as(?u64, 150), cfg.contracts[2].end_block);
+    }
+
+    // 2) contracts: end_block < from_block → 拒
+    {
+        const toml =
+            \\[rpc]
+            \\url = "https://rpc.example.com"
+            \\
+            \\[[contracts]]
+            \\name = "bad_range"
+            \\address = "0x1111111111111111111111111111111111111111"
+            \\abi_path = "./a.abi"
+            \\from_block = 200
+            \\end_block = 199
+            \\events = ["Transfer"]
+        ;
+        var cfg = try loadFromString(alloc, toml);
+        defer cfg.deinit(alloc);
+        try std.testing.expectEqual(@as(?u64, 199), cfg.contracts[0].end_block);
+        try std.testing.expectError(error.InvalidConfig, validate(&cfg));
+    }
+
+    // 3) templates: 缺省 null、有效 end_block 通过、end_block < from_block 拒
+    {
+        var dflt = try loadTemplateFixture(alloc, "", "");
+        defer dflt.deinit(alloc);
+        try std.testing.expect(dflt.templates[0].end_block == null);
+        try validate(&dflt);
+
+        var ok = try loadTemplateFixture(alloc, "", "from_block = 1000\nend_block = 2000\n");
+        defer ok.deinit(alloc);
+        try std.testing.expectEqual(@as(?u64, 2000), ok.templates[0].end_block);
+        try validate(&ok);
+
+        var bad = try loadTemplateFixture(alloc, "", "from_block = 1000\nend_block = 999\n");
+        defer bad.deinit(alloc);
+        try std.testing.expectEqual(@as(?u64, 999), bad.templates[0].end_block);
+        try std.testing.expectError(error.InvalidConfig, validate(&bad));
+    }
+}
+
+test "config [[blocks]] 解析全字段与默认值（零泄漏）" {
+    const alloc = std.testing.allocator;
+    const toml =
+        \\[rpc]
+        \\url = "https://rpc.example.com"
+        \\
+        \\[[chains]]
+        \\name = "ethereum"
+        \\chain_id = 1
+        \\rpc_url = "https://eth.example.com"
+        \\
+        \\[[blocks]]
+        \\name = "hourly_snapshot"
+        \\interval = 300
+        \\from_block = 19000000
+        \\end_block = 20000000
+        \\poll_interval_ms = 5000
+        \\chain = "ethereum"
+        \\
+        \\[[blocks]]
+        \\name = "every_block"
+        \\interval = 1
+        \\from_block = 100
+    ;
+    var cfg = try loadFromString(alloc, toml);
+    defer cfg.deinit(alloc);
+    try validate(&cfg);
+
+    try std.testing.expectEqual(@as(usize, 2), cfg.blocks.len);
+    try std.testing.expectEqualStrings("hourly_snapshot", cfg.blocks[0].name);
+    try std.testing.expectEqual(@as(u64, 300), cfg.blocks[0].interval);
+    try std.testing.expectEqual(@as(u64, 19000000), cfg.blocks[0].from_block);
+    try std.testing.expectEqual(@as(?u64, 20000000), cfg.blocks[0].end_block);
+    try std.testing.expectEqual(@as(?u32, 5000), cfg.blocks[0].poll_interval_ms);
+    try std.testing.expectEqualStrings("ethereum", cfg.blocks[0].chain);
+
+    try std.testing.expectEqualStrings("every_block", cfg.blocks[1].name);
+    try std.testing.expectEqual(@as(u64, 1), cfg.blocks[1].interval);
+    try std.testing.expectEqual(@as(u64, 100), cfg.blocks[1].from_block);
+    try std.testing.expect(cfg.blocks[1].end_block == null);
+    try std.testing.expect(cfg.blocks[1].poll_interval_ms == null);
+    try std.testing.expectEqualStrings("", cfg.blocks[1].chain);
+}
+
+test "config validate: [[blocks]] 校验 interval / end_block / 重名 / 冲突 / chain" {
+    const alloc = std.testing.allocator;
+
+    // 1) interval = 0 → 拒
+    {
+        const toml =
+            \\[rpc]
+            \\url = "https://rpc.example.com"
+            \\
+            \\[[blocks]]
+            \\name = "zero_interval"
+            \\interval = 0
+            \\from_block = 10
+        ;
+        var cfg = try loadFromString(alloc, toml);
+        defer cfg.deinit(alloc);
+        try std.testing.expectError(error.InvalidConfig, validate(&cfg));
+    }
+
+    // 2) end_block < from_block → 拒
+    {
+        const toml =
+            \\[rpc]
+            \\url = "https://rpc.example.com"
+            \\
+            \\[[blocks]]
+            \\name = "bad_range"
+            \\interval = 10
+            \\from_block = 500
+            \\end_block = 499
+        ;
+        var cfg = try loadFromString(alloc, toml);
+        defer cfg.deinit(alloc);
+        try std.testing.expectError(error.InvalidConfig, validate(&cfg));
+    }
+
+    // 3) name 为空 → 拒
+    {
+        const toml =
+            \\[rpc]
+            \\url = "https://rpc.example.com"
+            \\
+            \\[[blocks]]
+            \\interval = 10
+            \\from_block = 1
+        ;
+        var cfg = try loadFromString(alloc, toml);
+        defer cfg.deinit(alloc);
+        try std.testing.expectError(error.InvalidConfig, validate(&cfg));
+    }
+
+    // 4) blocks 内部重名 → 拒
+    {
+        const toml =
+            \\[rpc]
+            \\url = "https://rpc.example.com"
+            \\
+            \\[[blocks]]
+            \\name = "dup"
+            \\interval = 10
+            \\from_block = 1
+            \\
+            \\[[blocks]]
+            \\name = "dup"
+            \\interval = 20
+            \\from_block = 2
+        ;
+        var cfg = try loadFromString(alloc, toml);
+        defer cfg.deinit(alloc);
+        try std.testing.expectError(error.InvalidConfig, validate(&cfg));
+    }
+
+    // 5) 与 [[contracts]] 重名 → 拒
+    {
+        const toml =
+            \\[rpc]
+            \\url = "https://rpc.example.com"
+            \\
+            \\[[contracts]]
+            \\name = "shared"
+            \\address = "0x1111111111111111111111111111111111111111"
+            \\abi_path = "./a.abi"
+            \\from_block = 1
+            \\events = ["Transfer"]
+            \\
+            \\[[blocks]]
+            \\name = "shared"
+            \\interval = 10
+            \\from_block = 1
+        ;
+        var cfg = try loadFromString(alloc, toml);
+        defer cfg.deinit(alloc);
+        try std.testing.expectError(error.InvalidConfig, validate(&cfg));
+    }
+
+    // 6) 与 [[templates]] 重名 → 拒
+    {
+        var clash = try loadTemplateFixture(alloc, "", "[[blocks]]\nname = \"curve\"\ninterval = 10\nfrom_block = 1\n");
+        defer clash.deinit(alloc);
+        try std.testing.expectError(error.InvalidConfig, validate(&clash));
+    }
+
+    // 7) 未知 chain → 拒
+    {
+        const toml =
+            \\[rpc]
+            \\url = "https://rpc.example.com"
+            \\
+            \\[[chains]]
+            \\name = "ethereum"
+            \\chain_id = 1
+            \\rpc_url = "https://eth.example.com"
+            \\
+            \\[[blocks]]
+            \\name = "snap"
+            \\interval = 10
+            \\from_block = 1
+            \\chain = "unknown_chain"
+        ;
+        var cfg = try loadFromString(alloc, toml);
+        defer cfg.deinit(alloc);
+        try std.testing.expectError(error.InvalidConfig, validate(&cfg));
+    }
+
+    // 8) 解析中途失败时 current_block 正常释放不泄漏
+    {
+        const bad =
+            \\[[blocks]]
+            \\name = "partial"
+            \\chain = "ethereum"
+            \\interval = not_a_number
+        ;
+        try std.testing.expectError(error.InvalidCharacter, loadFromString(alloc, bad));
+    }
 }

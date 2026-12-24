@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
 
 env:
-  # 与 src/ 使用的 Zig 版本保持一致；官方稳定版 0.17.0 已发布，
+  # 与 src/ 使用的 Zig 版本保持一致；官方稳定版 0.17.1 已发布，
   # 从 ziglang.org/download/<version> 下载（命名 zig-<triplet>-<version>）。
-  ZIG_VERSION: "0.17.0"
+  ZIG_VERSION: "0.17.1"
 
 # 默认最小权限；只有 publish job 需要写权限（建 GitHub Release）
 permissions:

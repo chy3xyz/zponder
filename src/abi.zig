@@ -469,18 +469,27 @@ fn decodeDynamicValue(alloc: std.mem.Allocator, data: []const u8, offset_hex: us
     return result;
 }
 
+/// 将地址 hex 格式化为全小写 `0x...` 字符串
+fn formatLowerAddress(alloc: std.mem.Allocator, addr_hex: []const u8) std.mem.Allocator.Error![]u8 {
+    var result = try alloc.alloc(u8, 2 + addr_hex.len);
+    result[0] = '0';
+    result[1] = 'x';
+    for (addr_hex, 0..) |ch, i| {
+        result[2 + i] = std.ascii.toLower(ch);
+    }
+    return result;
+}
+
 /// 解码静态类型的 32 字节值
 fn decodeStaticValue(alloc: std.mem.Allocator, abi_type: []const u8, hex_word: []const u8) ![]u8 {
     if (std.mem.eql(u8, abi_type, "address")) {
-        // address: 最后 20 字节 = 40 hex 字符
-        if (hex_word.len >= 40) {
-            const addr_hex = hex_word[hex_word.len - 40 ..];
-            var result = try alloc.alloc(u8, 2 + 40);
-            result[0] = '0';
-            result[1] = 'x';
-            @memcpy(result[2..], addr_hex);
-            return result;
-        }
+        // address: 最后 20 字节 = 40 hex 字符，统一转为小写
+        const clean = if (std.mem.startsWith(u8, hex_word, "0x") or std.mem.startsWith(u8, hex_word, "0X"))
+            hex_word[2..]
+        else
+            hex_word;
+        const addr_hex = if (clean.len >= 40) clean[clean.len - 40 ..] else clean;
+        return formatLowerAddress(alloc, addr_hex);
     } else if (std.mem.eql(u8, abi_type, "bool")) {
         const val = hexWordToU256(hex_word);
         return try alloc.dupe(u8, if (val != 0) "true" else "false");
@@ -691,7 +700,7 @@ pub fn decodeLog(alloc: std.mem.Allocator, event: *const AbiEvent, topics: []con
 
     var topic_idx: usize = 1; // topic0 是事件签名，从 topic1 开始
     var data_word_idx: usize = 0; // 当前读取的 32 字节 word 索引
-    const hex_start: usize = @as(usize, @intFromBool(std.mem.startsWith(u8, data, "0x"))) * 2;
+    const hex_start: usize = @as(usize, @intFromBool(std.mem.startsWith(u8, data, "0x") or std.mem.startsWith(u8, data, "0X"))) * 2;
     const hex_data = data[hex_start..];
 
     for (event.inputs) |input| {
@@ -708,7 +717,7 @@ pub fn decodeLog(alloc: std.mem.Allocator, event: *const AbiEvent, topics: []con
                 } else {
                     // 静态类型：topic 中直接是 32 字节值（带 0x 前缀）
                     // 去掉 0x 前缀后取最后 64 个 hex 字符
-                    const topic_hex = if (std.mem.startsWith(u8, topic, "0x")) topic[2..] else topic;
+                    const topic_hex = if (std.mem.startsWith(u8, topic, "0x") or std.mem.startsWith(u8, topic, "0X")) topic[2..] else topic;
                     const word = if (topic_hex.len >= 64) topic_hex[topic_hex.len - 64 ..] else topic_hex;
                     const decoded = try decodeStaticValue(alloc, input.type, word);
                     try fields.append(alloc, .{ .name = input.name, .value = decoded });
@@ -1340,8 +1349,12 @@ fn decodeCallScalar(alloc: std.mem.Allocator, abi_type: []const u8, hex: []const
     if (std.mem.eql(u8, abi_type, "address")) {
         if (hex.len >= 64) {
             const word = hex[0..64];
-            return try std.fmt.allocPrint(alloc, "0x{s}", .{word[word.len - 40 ..]});
+            return formatLowerAddress(alloc, word[word.len - 40 ..]);
         }
+        if (hex.len >= 40) {
+            return formatLowerAddress(alloc, hex[hex.len - 40 ..]);
+        }
+        return formatLowerAddress(alloc, hex);
     }
 
     if (std.mem.startsWith(u8, abi_type, "uint") or std.mem.startsWith(u8, abi_type, "int")) {
@@ -1561,4 +1574,113 @@ test "函数结构体返回值按单个输出和多返回值分开解码" {
     const nested = try decodeCallResult(alloc, "(uint256,(uint256,string))", "0x" ++ w7 ++ off40 ++ w9 ++ off40 ++ len2 ++ ab);
     defer alloc.free(nested);
     try std.testing.expectEqualStrings("[\"7\",[\"9\",\"0x6162\"]]", nested);
+}
+
+test "address 解码统一归一化为小写 0x hex" {
+    const alloc = std.testing.allocator;
+    const w_addr1_upper = "000000000000000000000000ABCDEF0123456789ABCDEF0123456789ABCDEF01";
+    const w_addr2_upper = "0000000000000000000000006B175474E89094C44DA98B954EEDEAC495271D0F";
+    const w_num = "0000000000000000000000000000000000000000000000000000000000000005";
+    const addr1_lower = "0xabcdef0123456789abcdef0123456789abcdef01";
+    const addr2_lower = "0x6b175474e89094c44da98b954eedeac495271d0f";
+
+    // 1. indexed address topic + non-indexed address in log data
+    {
+        const event = AbiEvent{
+            .name = "Transfer",
+            .inputs = &.{
+                .{ .name = "from", .type = "address", .indexed = true },
+                .{ .name = "to", .type = "address", .indexed = false },
+            },
+            .signature = std.mem.zeroes([32]u8),
+        };
+        const topics = &.{
+            "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+            "0x" ++ w_addr1_upper,
+        };
+        const decoded = try decodeLog(alloc, &event, topics, "0x" ++ w_addr2_upper);
+        defer {
+            for (decoded.fields) |f| alloc.free(f.value);
+            alloc.free(decoded.fields);
+        }
+        try std.testing.expectEqualStrings(addr1_lower, decoded.fields[0].value);
+        try std.testing.expectEqualStrings(addr2_lower, decoded.fields[1].value);
+    }
+
+    // 2. address[] 动态数组 + address[2] 定长数组 in log data
+    {
+        const event = AbiEvent{
+            .name = "Batch",
+            .inputs = &.{
+                .{ .name = "dyn", .type = "address[]", .indexed = false },
+                .{ .name = "fixed", .type = "address[2]", .indexed = false },
+            },
+            .signature = std.mem.zeroes([32]u8),
+        };
+        // head: word 0 = offset 96 (0x60) to dyn; word 1..2 = fixed[0..1]
+        // tail at 0x60: len = 2, addr1, addr2
+        const data = "0x" ++
+            "0000000000000000000000000000000000000000000000000000000000000060" ++
+            w_addr2_upper ++ w_addr1_upper ++
+            "0000000000000000000000000000000000000000000000000000000000000002" ++
+            w_addr1_upper ++ w_addr2_upper;
+        const decoded = try decodeLog(alloc, &event, &.{}, data);
+        defer {
+            for (decoded.fields) |f| alloc.free(f.value);
+            alloc.free(decoded.fields);
+        }
+        try std.testing.expectEqualStrings("[\"" ++ addr1_lower ++ "\",\"" ++ addr2_lower ++ "\"]", decoded.fields[0].value);
+        try std.testing.expectEqualStrings("[\"" ++ addr2_lower ++ "\",\"" ++ addr1_lower ++ "\"]", decoded.fields[1].value);
+    }
+
+    // 3. tuple & tuple[] containing address in log data
+    {
+        const event = AbiEvent{
+            .name = "Orders",
+            .inputs = &.{
+                .{ .name = "single", .type = "(address,uint256)", .indexed = false },
+                .{ .name = "list", .type = "(address,uint256)[]", .indexed = false },
+            },
+            .signature = std.mem.zeroes([32]u8),
+        };
+        // head: word 0..1 = single (addr1, num), word 2 = offset 96 (0x60) to list
+        // tail at 0x60: len = 1, (addr2, num)
+        const data = "0x" ++
+            w_addr1_upper ++ w_num ++
+            "0000000000000000000000000000000000000000000000000000000000000060" ++
+            "0000000000000000000000000000000000000000000000000000000000000001" ++
+            w_addr2_upper ++ w_num;
+        const decoded = try decodeLog(alloc, &event, &.{}, data);
+        defer {
+            for (decoded.fields) |f| alloc.free(f.value);
+            alloc.free(decoded.fields);
+        }
+        try std.testing.expectEqualStrings("[\"" ++ addr1_lower ++ "\",\"0x" ++ w_num ++ "\"]", decoded.fields[0].value);
+        try std.testing.expectEqualStrings("[[\"" ++ addr2_lower ++ "\",\"0x" ++ w_num ++ "\"]]", decoded.fields[1].value);
+    }
+
+    // 4. decodeSingleOutput("address", ...) + address[] + tuple + tuple[]
+    {
+        const single = try decodeSingleOutput(alloc, "address", "0x" ++ w_addr1_upper);
+        defer alloc.free(single);
+        try std.testing.expectEqualStrings(addr1_lower, single);
+
+        const dyn_arr = try decodeSingleOutput(alloc, "address[]", "0x" ++
+            "0000000000000000000000000000000000000000000000000000000000000020" ++
+            "0000000000000000000000000000000000000000000000000000000000000002" ++
+            w_addr1_upper ++ w_addr2_upper);
+        defer alloc.free(dyn_arr);
+        try std.testing.expectEqualStrings("[\"" ++ addr1_lower ++ "\",\"" ++ addr2_lower ++ "\"]", dyn_arr);
+
+        const tup = try decodeSingleOutput(alloc, "(address,uint256)", "0x" ++ w_addr2_upper ++ w_num);
+        defer alloc.free(tup);
+        try std.testing.expectEqualStrings("[\"" ++ addr2_lower ++ "\",\"5\"]", tup);
+
+        const tup_arr = try decodeSingleOutput(alloc, "(address,uint256)[]", "0x" ++
+            "0000000000000000000000000000000000000000000000000000000000000020" ++
+            "0000000000000000000000000000000000000000000000000000000000000001" ++
+            w_addr1_upper ++ w_num);
+        defer alloc.free(tup_arr);
+        try std.testing.expectEqualStrings("[[\"" ++ addr1_lower ++ "\",\"5\"]]", tup_arr);
+    }
 }

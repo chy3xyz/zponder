@@ -37,6 +37,23 @@ pub const VarMap = struct {
     }
 };
 
+/// 校验模板 `{#include FILE}` 的路径：仅允许 `pages/` 下的相对路径，禁止 `..`、反斜杠、绝对路径与控制字符。
+pub fn isSafeIncludePath(path: []const u8) bool {
+    if (path.len == 0 or path.len > 256) return false;
+    if (!std.mem.startsWith(u8, path, "pages/")) return false;
+    for (path) |ch| {
+        if (ch == '\\' or ch == 0 or ch == ':' or ch < 0x20) return false;
+    }
+    const sub = path["pages/".len..];
+    if (sub.len == 0) return false;
+    var it = std.mem.splitScalar(u8, sub, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0) return false;
+        if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
+}
+
 /// 渲染模板：替换 {$VAR} 为值，{#include FILE} 为文件内容
 pub fn render(
     alloc: std.mem.Allocator,
@@ -57,11 +74,13 @@ pub fn render(
                 break;
             };
             const include_path = std.mem.trim(u8, template[start..end], " \t");
-            if (std.Io.Dir.cwd().access(io, include_path, .{})) {
-                const content = std.Io.Dir.cwd().readFileAlloc(io, include_path, alloc, .limited(1024 * 1024)) catch "";
+            if (!isSafeIncludePath(include_path)) {
+                try out.appendSlice(alloc, "<!-- include rejected -->");
+            } else if (std.Io.Dir.cwd().readFileAlloc(io, include_path, alloc, .limited(1024 * 1024))) |content| {
+                defer alloc.free(content);
                 try out.appendSlice(alloc, content);
             } else |_| {
-                try out.print(alloc, "<!-- include not found: {s} -->", .{include_path});
+                try out.appendSlice(alloc, "<!-- include not found -->");
             }
             i = end + 1;
             continue;
@@ -121,4 +140,24 @@ test "render json vars" {
     defer alloc.free(result);
     try std.testing.expect(std.mem.indexOf(u8, result, "0.1.0") != null);
     try std.testing.expect(std.mem.indexOf(u8, result, "\"dai\"") != null);
+}
+
+test "isSafeIncludePath 拒绝路径穿越与目录外文件" {
+    try std.testing.expect(isSafeIncludePath("pages/header.html"));
+    try std.testing.expect(isSafeIncludePath("pages/partials/nav.html"));
+    try std.testing.expect(!isSafeIncludePath(""));
+    try std.testing.expect(!isSafeIncludePath("config.toml"));
+    try std.testing.expect(!isSafeIncludePath("/etc/passwd"));
+    try std.testing.expect(!isSafeIncludePath("pages/../config.toml"));
+    try std.testing.expect(!isSafeIncludePath("pages/./header.html"));
+    try std.testing.expect(!isSafeIncludePath("pages/sub/../../secret.txt"));
+    try std.testing.expect(!isSafeIncludePath("pages\\header.html"));
+    try std.testing.expect(!isSafeIncludePath("pages/"));
+
+    const alloc = std.testing.allocator;
+    var vars = try VarMap.init(alloc, 0);
+    defer vars.deinit(alloc);
+    const out = try render(alloc, undefined, "before{#include /etc/passwd}after", vars);
+    defer alloc.free(out);
+    try std.testing.expectEqualStrings("before<!-- include rejected -->after", out);
 }

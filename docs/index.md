@@ -1,6 +1,6 @@
 ---
 layout: home
-description: EVM event indexer in Zig 0.17.0.
+description: EVM event indexer in Zig 0.17.1.
 hero:
   name: zponder
   text: EVM event indexer in Zig

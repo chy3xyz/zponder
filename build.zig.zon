@@ -1,8 +1,8 @@
 .{
     .name = .zponder,
-    .version = "0.9.1",
+    .version = "0.10.0",
     .fingerprint = 0xf792d1784b9db5e6,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .zgraphql = .{
             .url = "git+https://github.com/chy3xyz/zgraphql#fa6244327b4e4d051f78dc78f4684b0487d6fbf4",

@@ -181,6 +181,8 @@ pub const Client = struct {
         transaction_count: u64,
     };
 
+    pub const max_block_batch_size: usize = 100;
+
     pub fn getBlockData(self: *Client, block_number: u64) !?BlockData {
         const params = try std.fmt.allocPrint(self.alloc, "[\"0x{x}\",false]", .{block_number});
         defer self.alloc.free(params);
@@ -191,52 +193,46 @@ pub const Client = struct {
         const parsed = try std.json.parseFromSlice(std.json.Value, self.alloc, raw, .{});
         defer parsed.deinit();
 
+        if (parsed.value != .object) return null;
         const result = parsed.value.object.get("result") orelse return null;
-        if (result != .object) return null;
-        const obj = result.object;
+        return parseBlockDataValue(self.alloc, result);
+    }
 
-        const hash_val = obj.get("hash") orelse return null;
-        if (hash_val != .string) return null;
+    /// JSON-RPC 2.0 Batch 批量拉取多个区块头，显著降低公网 RTT 下的时间戳拉取延迟。
+    /// 若节点不支持 Batch，自动优雅降级为逐块 `getBlockData`。调用方用 `freeBlockDataSlice` 释放。
+    pub fn getBlocksDataBatch(self: *Client, block_numbers: []const u64) ![]?BlockData {
+        const out = try self.alloc.alloc(?BlockData, block_numbers.len);
+        @memset(out, null);
+        errdefer freeBlockDataSlice(self.alloc, out);
 
-        const number_str = obj.get("number") orelse return null;
-        const block_num = if (number_str == .string) utils.parseHexU64(number_str.string) catch return null else return null;
-
-        const timestamp_str = obj.get("timestamp") orelse return null;
-        const ts = if (timestamp_str == .string) utils.parseHexU64(timestamp_str.string) catch return null else return null;
-
-        const miner_str = if (obj.get("miner")) |m| blk: {
-            if (m == .string) break :blk try self.alloc.dupe(u8, m.string);
-            break :blk try self.alloc.dupe(u8, "");
-        } else try self.alloc.dupe(u8, "");
-
-        const gas_used_str = obj.get("gasUsed") orelse return null;
-        const gu = if (gas_used_str == .string) utils.parseHexU64(gas_used_str.string) catch return null else return null;
-
-        const gas_limit_str = obj.get("gasLimit") orelse return null;
-        const gl = if (gas_limit_str == .string) utils.parseHexU64(gas_limit_str.string) catch return null else return null;
-
-        const base_fee = if (obj.get("baseFeePerGas")) |bf| blk: {
-            if (bf == .string) break :blk try self.alloc.dupe(u8, bf.string);
-            break :blk try self.alloc.dupe(u8, "0x0");
-        } else try self.alloc.dupe(u8, "0x0");
-
-        var tx_count: u64 = 0;
-        if (obj.get("transactions")) |txs| {
-            if (txs == .array) {
-                tx_count = txs.array.items.len;
-            }
+        if (block_numbers.len == 0) return out;
+        if (block_numbers.len == 1) {
+            out[0] = try self.getBlockData(block_numbers[0]);
+            return out;
         }
 
-        return BlockData{
-            .hash = try self.alloc.dupe(u8, hash_val.string),
-            .number = block_num,
-            .timestamp = ts,
-            .miner = miner_str,
-            .gas_used = gu,
-            .gas_limit = gl,
-            .base_fee_per_gas = base_fee,
-            .transaction_count = tx_count,
+        const base_id = self.next_id.fetchAdd(block_numbers.len, .monotonic);
+        const payload = try formatBlockBatchPayload(self.alloc, block_numbers, base_id);
+        defer self.alloc.free(payload);
+
+        const raw = self.rpcBatchWithRetry(payload) catch |e| {
+            log.warn("JSON-RPC Batch 区块头请求失败 ({any})，降级逐块拉取", .{e});
+            for (block_numbers, 0..) |bn, i| {
+                out[i] = self.getBlockData(bn) catch null;
+            }
+            return out;
         };
+        defer self.alloc.free(raw);
+
+        const parsed_slice = parseBlockBatchResponse(self.alloc, raw, block_numbers.len, base_id) catch |e| {
+            log.warn("JSON-RPC Batch 区块头响应解析失败 ({any})，降级逐块拉取", .{e});
+            for (block_numbers, 0..) |bn, i| {
+                out[i] = self.getBlockData(bn) catch null;
+            }
+            return out;
+        };
+        self.alloc.free(out);
+        return parsed_slice;
     }
 
     pub fn freeBlockData(alloc: std.mem.Allocator, data: BlockData) void {
@@ -245,8 +241,29 @@ pub const Client = struct {
         alloc.free(data.base_fee_per_gas);
     }
 
+    pub fn freeBlockDataSlice(alloc: std.mem.Allocator, items: []?BlockData) void {
+        for (items) |maybe| {
+            if (maybe) |d| freeBlockData(alloc, d);
+        }
+        alloc.free(items);
+    }
+
+    /// 校验 eth_call calldata 必须为合法 0x 开头十六进制串，防止 JSON-RPC 参数注入。
+    pub fn isValidHexData(data: []const u8) bool {
+        if (data.len < 2 or data[0] != '0' or data[1] != 'x') return false;
+        const hex = data[2..];
+        if (hex.len % 2 != 0) return false;
+        for (hex) |ch| {
+            if (!std.ascii.isHex(ch)) return false;
+        }
+        return true;
+    }
+
     /// 调用合约方法 (eth_call)。返回原始 hex 结果字符串。
     pub fn ethCall(self: *Client, to: []const u8, data: []const u8, block_number: ?u64) ![]u8 {
+        if (!utils.isValidAddress(to)) return error.InvalidAddress;
+        if (!isValidHexData(data)) return error.InvalidCallData;
+
         const block_tag = if (block_number) |bn|
             try std.fmt.allocPrint(self.alloc, "\"0x{x}\"", .{bn})
         else
@@ -373,8 +390,70 @@ pub const Client = struct {
         _ = self.concurrent_requests.fetchSub(1, .monotonic);
     }
 
+    /// 带指数退避重试与熔断保护的 Batch JSON-RPC 调用。
+    fn rpcBatchWithRetry(self: *Client, payload: []const u8) ![]u8 {
+        const state = self.circuit_state.load(.monotonic);
+        if (state == .open) {
+            const now = std.Io.Timestamp.now(self.io, .real).toSeconds();
+            const last_fail = self.circuit_last_failure.load(.monotonic);
+            if (now - last_fail < 30) {
+                return error.CircuitBreakerOpen;
+            }
+            self.circuit_state.store(.half_open, .monotonic);
+        }
+
+        var attempt: u32 = 0;
+        while (true) {
+            if (self.rpcPostJson(payload)) |res| {
+                self.circuit_failures.store(0, .monotonic);
+                if (self.circuit_state.load(.monotonic) != .closed) {
+                    self.circuit_state.store(.closed, .monotonic);
+                }
+                return res;
+            } else |e| {
+                if (e == error.RpcLimitExceeded or e == error.HttpClientError or e == error.RpcError) {
+                    return e;
+                }
+                attempt += 1;
+                if (self.config.urls.len > 1) {
+                    _ = self.url_index.fetchAdd(1, .monotonic);
+                }
+                if (attempt > self.config.retry_count) {
+                    const fails = self.circuit_failures.fetchAdd(1, .monotonic) + 1;
+                    if (fails >= 5) {
+                        self.circuit_state.store(.open, .monotonic);
+                        self.circuit_last_failure.store(std.Io.Timestamp.now(self.io, .real).toSeconds(), .monotonic);
+                    }
+                    return e;
+                }
+                const backoff_ms = 500 * std.math.pow(u32, 2, @min(attempt, 5));
+                std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(backoff_ms), .real) catch {};
+                if (state == .half_open) {
+                    self.circuit_state.store(.open, .monotonic);
+                    self.circuit_last_failure.store(std.Io.Timestamp.now(self.io, .real).toSeconds(), .monotonic);
+                    return e;
+                }
+            }
+        }
+    }
+
     /// 执行一次 RPC 调用
     fn rpcCall(self: *Client, method: []const u8, params: []const u8) ![]u8 {
+        const id = self.next_id.fetchAdd(1, .monotonic);
+
+        var req_buf: std.ArrayList(u8) = .empty;
+        defer req_buf.deinit(self.alloc);
+
+        try req_buf.print(self.alloc,
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"{s}\",\"params\":{s},\"id\":{d}}}",
+            .{ method, params, id },
+        );
+
+        return self.rpcPostJson(req_buf.items);
+    }
+
+    /// 发送 JSON-RPC POST 请求（支持单条对象或 Batch 数组）
+    fn rpcPostJson(self: *Client, payload: []const u8) ![]u8 {
         self.acquireSlot();
         defer self.releaseSlot();
 
@@ -393,16 +472,6 @@ pub const Client = struct {
         }
         if (!acquired) return error.RpcBusy;
         defer self.http_mutex.unlock(self.io);
-
-        const id = self.next_id.fetchAdd(1, .monotonic);
-
-        var req_buf: std.ArrayList(u8) = .empty;
-        defer req_buf.deinit(self.alloc);
-
-        try req_buf.print(self.alloc,
-            "{{\"jsonrpc\":\"2.0\",\"method\":\"{s}\",\"params\":{s},\"id\":{d}}}",
-            .{ method, params, id },
-        );
 
         var response_writer: std.Io.Writer.Allocating = .init(self.alloc);
         defer response_writer.deinit();
@@ -436,7 +505,7 @@ pub const Client = struct {
         const result = self.http_client.fetch(.{
             .location = .{ .url = target_url },
             .method = .POST,
-            .payload = req_buf.items,
+            .payload = payload,
             // 复用池内陈旧连接会导致读永久挂起。禁用 keep_alive，每次新建连接。
             .keep_alive = false,
             .extra_headers = &.{
@@ -651,6 +720,104 @@ pub fn parseLogObject(alloc: std.mem.Allocator, obj: std.json.ObjectMap) !Log {
         .log_index = log_index,
         .removed = removed,
     };
+}
+
+fn parseBlockDataValue(alloc: std.mem.Allocator, value: std.json.Value) !?Client.BlockData {
+    if (value != .object) return null;
+    const obj = value.object;
+
+    const hash_val = obj.get("hash") orelse return null;
+    if (hash_val != .string) return null;
+
+    const number_str = obj.get("number") orelse return null;
+    const block_num = if (number_str == .string) utils.parseHexU64(number_str.string) catch return null else return null;
+
+    const timestamp_str = obj.get("timestamp") orelse return null;
+    const ts = if (timestamp_str == .string) utils.parseHexU64(timestamp_str.string) catch return null else return null;
+
+    const gas_used_str = obj.get("gasUsed") orelse return null;
+    const gu = if (gas_used_str == .string) utils.parseHexU64(gas_used_str.string) catch return null else return null;
+
+    const gas_limit_str = obj.get("gasLimit") orelse return null;
+    const gl = if (gas_limit_str == .string) utils.parseHexU64(gas_limit_str.string) catch return null else return null;
+
+    const hash = try alloc.dupe(u8, hash_val.string);
+    errdefer alloc.free(hash);
+
+    const miner_str = if (obj.get("miner")) |m| blk: {
+        if (m == .string) break :blk try alloc.dupe(u8, m.string);
+        break :blk try alloc.dupe(u8, "");
+    } else try alloc.dupe(u8, "");
+    errdefer alloc.free(miner_str);
+
+    const base_fee = if (obj.get("baseFeePerGas")) |bf| blk: {
+        if (bf == .string) break :blk try alloc.dupe(u8, bf.string);
+        break :blk try alloc.dupe(u8, "0x0");
+    } else try alloc.dupe(u8, "0x0");
+
+    var tx_count: u64 = 0;
+    if (obj.get("transactions")) |txs| {
+        if (txs == .array) {
+            tx_count = txs.array.items.len;
+        }
+    }
+
+    return Client.BlockData{
+        .hash = hash,
+        .number = block_num,
+        .timestamp = ts,
+        .miner = miner_str,
+        .gas_used = gu,
+        .gas_limit = gl,
+        .base_fee_per_gas = base_fee,
+        .transaction_count = tx_count,
+    };
+}
+
+pub fn formatBlockBatchPayload(alloc: std.mem.Allocator, block_numbers: []const u64, base_id: u64) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(alloc);
+    try buf.append(alloc, '[');
+    for (block_numbers, 0..) |bn, i| {
+        if (i > 0) try buf.append(alloc, ',');
+        try buf.print(alloc,
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"eth_getBlockByNumber\",\"params\":[\"0x{x}\",false],\"id\":{d}}}",
+            .{ bn, base_id + i },
+        );
+    }
+    try buf.append(alloc, ']');
+    return buf.toOwnedSlice(alloc);
+}
+
+pub fn parseBlockBatchResponse(alloc: std.mem.Allocator, raw: []const u8, count: usize, base_id: u64) ![]?Client.BlockData {
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+    defer parsed.deinit();
+
+    if (parsed.value != .array) return error.BatchNotSupported;
+
+    const out = try alloc.alloc(?Client.BlockData, count);
+    @memset(out, null);
+    errdefer Client.freeBlockDataSlice(alloc, out);
+
+    for (parsed.value.array.items) |item| {
+        if (item != .object) continue;
+        const id_val = item.object.get("id") orelse continue;
+        const id_u64: u64 = switch (id_val) {
+            .integer => |v| if (v >= 0) @intCast(v) else continue,
+            else => continue,
+        };
+        if (id_u64 < base_id) continue;
+        const idx = id_u64 - base_id;
+        if (idx >= count) continue;
+        if (item.object.get("error") != null) continue;
+        const result = item.object.get("result") orelse continue;
+        if (out[idx]) |existing| {
+            Client.freeBlockData(alloc, existing);
+            out[idx] = null;
+        }
+        out[idx] = try parseBlockDataValue(alloc, result);
+    }
+    return out;
 }
 
 /// 解析日志列表 JSON（eth_getLogs 完整响应）
@@ -1132,3 +1299,68 @@ test "request_timeout_ms 切断只接受不回应的 RPC" {
         else => return err,
     }
 }
+
+test "formatBlockBatchPayload 生成标准 JSON-RPC 2.0 数组请求" {
+    const alloc = std.testing.allocator;
+    const payload = try formatBlockBatchPayload(alloc, &.{ 10, 255 }, 100);
+    defer alloc.free(payload);
+    try std.testing.expectEqualStrings(
+        "[{\"jsonrpc\":\"2.0\",\"method\":\"eth_getBlockByNumber\",\"params\":[\"0xa\",false],\"id\":100},{\"jsonrpc\":\"2.0\",\"method\":\"eth_getBlockByNumber\",\"params\":[\"0xff\",false],\"id\":101}]",
+        payload,
+    );
+}
+
+test "parseBlockBatchResponse 支持乱序响应按 id 对齐与 null 容错" {
+    const alloc = std.testing.allocator;
+    const raw =
+        \\[
+        \\  {"jsonrpc":"2.0","id":12,"result":{"hash":"0xbbb","number":"0xc","timestamp":"0x64","gasUsed":"0x1","gasLimit":"0x2","transactions":[]}},
+        \\  {"jsonrpc":"2.0","id":11,"result":null},
+        \\  {"jsonrpc":"2.0","id":10,"result":{"hash":"0xaaa","number":"0xa","timestamp":"0x50","gasUsed":"0x3","gasLimit":"0x4","miner":"0x111","baseFeePerGas":"0x7","transactions":["0x1","0x2"]}}
+        \\]
+    ;
+    const res = try parseBlockBatchResponse(alloc, raw, 3, 10);
+    defer Client.freeBlockDataSlice(alloc, res);
+
+    try std.testing.expect(res[0] != null);
+    try std.testing.expectEqual(@as(u64, 10), res[0].?.number);
+    try std.testing.expectEqual(@as(u64, 0x50), res[0].?.timestamp);
+    try std.testing.expectEqual(@as(u64, 2), res[0].?.transaction_count);
+    try std.testing.expect(res[1] == null);
+    try std.testing.expect(res[2] != null);
+    try std.testing.expectEqual(@as(u64, 12), res[2].?.number);
+    try std.testing.expectEqual(@as(u64, 0x64), res[2].?.timestamp);
+}
+
+test "parseBlockBatchResponse 非数组响应返回 BatchNotSupported 供降级" {
+    const alloc = std.testing.allocator;
+    const err_res = parseBlockBatchResponse(alloc, "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"batch not supported\"}}", 2, 1);
+    try std.testing.expectError(error.BatchNotSupported, err_res);
+}
+
+test "ethCall 校验 to 与 data 拒绝 JSON-RPC 参数注入" {
+    try std.testing.expect(Client.isValidHexData("0x"));
+    try std.testing.expect(Client.isValidHexData("0x06fdde03"));
+    try std.testing.expect(!Client.isValidHexData("06fdde03"));
+    try std.testing.expect(!Client.isValidHexData("0x123"));
+    try std.testing.expect(!Client.isValidHexData("0x06fdde03\",\"from\":\"0xdead"));
+
+    const rpc_cfg = config.RpcConfig{
+        .url = "http://127.0.0.1:1",
+        .retry_count = 1,
+        .retry_delay_ms = 10,
+        .request_timeout_ms = 50,
+        .max_concurrent = 4,
+    };
+    var client = Client.init(std.testing.allocator, undefined, &rpc_cfg);
+    defer client.deinit();
+    try std.testing.expectError(
+        error.InvalidAddress,
+        client.ethCall("0x0000000000000000000000000000000000000001\",\"from\":\"0x00", "0x06fdde03", null),
+    );
+    try std.testing.expectError(
+        error.InvalidCallData,
+        client.ethCall("0x0000000000000000000000000000000000000001", "0x06fdde03\",\"gas\":\"0x1", null),
+    );
+}
+

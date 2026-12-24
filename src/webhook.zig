@@ -2,6 +2,7 @@ const std = @import("std");
 const c = @import("c");
 const log = @import("log.zig");
 const db = @import("db.zig");
+const utils = @import("utils.zig");
 
 pub const default_db_path = "webhook_outbox.db";
 pub const max_attempts: u32 = 8;
@@ -114,15 +115,20 @@ pub const Manager = struct {
         var buf: std.Io.Writer.Allocating = .init(self.alloc);
         defer buf.deinit();
         const w = &buf.writer;
-        w.print(
-            "{{\"contract\":\"{s}\",\"event\":\"{s}\",\"block_number\":{d},\"fields\":{{",
-            .{ contract_name, event_name, block_number },
-        ) catch return;
+        w.writeAll("{\"contract\":\"") catch return;
+        utils.jsonEscapeString(w, contract_name) catch return;
+        w.writeAll("\",\"event\":\"") catch return;
+        utils.jsonEscapeString(w, event_name) catch return;
+        w.print("\",\"block_number\":{d},\"fields\":{{", .{block_number}) catch return;
         for (fields, 0..) |f, i| {
             if (i > 0) w.writeByte(',') catch return;
-            w.print("\"{s}\":\"{s}\"", .{ f.name, f.value }) catch return;
+            w.writeByte('"') catch return;
+            utils.jsonEscapeString(w, f.name) catch return;
+            w.writeAll("\":\"") catch return;
+            utils.jsonEscapeString(w, f.value) catch return;
+            w.writeByte('"') catch return;
         }
-        w.writeAll("}}}") catch return;
+        w.writeAll("}}") catch return;
 
         const payload = self.alloc.dupe(u8, buf.written()) catch return;
         defer self.alloc.free(payload);
@@ -349,4 +355,32 @@ test "webhook 失败退避，第 8 次标死信" {
     }
     try std.testing.expectEqual(@as(usize, 0), try mgr.countStatus(false));
     try std.testing.expectEqual(@as(usize, 1), try mgr.countStatus(true));
+}
+
+test "webhook enqueueEvent 转义不可信链上字符串防 JSON 注入" {
+    const alloc = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const path = "webhook-escape-test.db";
+    defer removeDb(io, path);
+
+    var mgr = try Manager.create(alloc, io, path);
+    defer mgr.deinit();
+    mgr.running.store(true, .release);
+
+    const evil = "hello\",\"injected\":true,\"x\":\"line1\nline2\\end";
+    const fields = [_]db.DecodedField{
+        .{ .name = "memo", .value = evil },
+    };
+    mgr.enqueueEvent("http://127.0.0.1:1/hook", "Token", "Note", &fields, 42);
+
+    var row = (try mgr.claimDue(0)).?;
+    defer row.deinit(alloc);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, row.payload, .{});
+    defer parsed.deinit();
+    const fields_obj = parsed.value.object.get("fields").?.object;
+    try std.testing.expect(fields_obj.get("injected") == null);
+    try std.testing.expectEqualStrings(evil, fields_obj.get("memo").?.string);
 }

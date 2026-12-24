@@ -7,8 +7,24 @@ const eth_rpc = @import("eth_rpc.zig");
 const abi = @import("abi.zig");
 const build_options = @import("build_options");
 const auth = @import("auth.zig");
+const http_server = @import("http_server.zig");
 
 const log = std.log.scoped(.graphql);
+
+const MAX_PROXY_CONNECTIONS: u32 = 128;
+const PROXY_IO_TIMEOUT_MS: u32 = 30_000;
+
+/// 校验 GraphQL 鉴权代理转发的 request-target：必须以单个 `/` 开头且不含控制字符或空白，
+/// 防止构造 `@attacker/...` 或 `//attacker/...` 改写 URL authority 导致 SSRF。
+pub fn isValidProxyTarget(target: []const u8) bool {
+    if (target.len == 0 or target.len > 8192) return false;
+    if (target[0] != '/') return false;
+    if (target.len >= 2 and target[1] == '/') return false;
+    for (target) |ch| {
+        if (ch <= 0x20 or ch == 0x7f or ch == '\\') return false;
+    }
+    return true;
+}
 
 /// Context passed to all GraphQL resolvers via user_data.
 pub const Context = struct {
@@ -17,6 +33,7 @@ pub const Context = struct {
     chain: []const u8,
     shutdown_flag: *std.atomic.Value(bool),
     rpc: *eth_rpc.Client,
+    cors_origins: []const []const u8 = &.{},
 };
 
 /// Schema definition using comptime SchemaBuilder.
@@ -156,6 +173,18 @@ pub fn start(alloc: std.mem.Allocator, cfg: *const config.GraphQLConfig, ctx: Co
     const public_addr = try std.Io.net.IpAddress.parseIp4(cfg.host, cfg.port);
     const token_copy = try alloc.dupe(u8, api_token);
     errdefer alloc.free(token_copy);
+
+    var cors_copy = try alloc.alloc([]const u8, ctx.cors_origins.len);
+    var cors_copied: usize = 0;
+    errdefer {
+        for (cors_copy[0..cors_copied]) |o| alloc.free(o);
+        alloc.free(cors_copy);
+    }
+    for (ctx.cors_origins) |o| {
+        cors_copy[cors_copied] = try alloc.dupe(u8, o);
+        cors_copied += 1;
+    }
+
     const internal_port: u16 = if (token_copy.len > 0) internalGraphqlPort(cfg.port) else cfg.port;
     const bind_addr = if (token_copy.len > 0)
         try std.Io.net.IpAddress.parseIp4("127.0.0.1", internal_port)
@@ -192,10 +221,12 @@ pub fn start(alloc: std.mem.Allocator, cfg: *const config.GraphQLConfig, ctx: Co
         ctx_ptr: *Context,
         rate_limiter: ?zg.RateLimiter,
         api_token: []u8,
+        cors_origins: []const []const u8,
         internal_port: u16,
         proxy_running: std.atomic.Value(bool),
         proxy_ready: std.atomic.Value(bool),
         proxy_ok: std.atomic.Value(bool),
+        active_proxy_conns: std.atomic.Value(u32),
         proxy_io: std.Io,
         proxy_listener: ?std.Io.net.Server,
         gate: *Gate,
@@ -206,6 +237,8 @@ pub fn start(alloc: std.mem.Allocator, cfg: *const config.GraphQLConfig, ctx: Co
                 self.gate.alive = false;
                 self.gate.mu.unlock();
                 self.allocator.free(self.api_token);
+                for (self.cors_origins) |o| self.allocator.free(o);
+                self.allocator.free(self.cors_origins);
                 self.ctx_ptr.shutdown_flag.store(true, .release);
                 self.schema_def.deinit();
                 if (self.rate_limiter) |*rl| rl.deinit();
@@ -260,6 +293,15 @@ pub fn start(alloc: std.mem.Allocator, cfg: *const config.GraphQLConfig, ctx: Co
             const io = threaded.io();
             self.proxy_io = io;
 
+            // 先等待活跃代理工作线程退出，再析构 threaded backend
+            defer {
+                var wait_ms: u32 = 0;
+                while (self.active_proxy_conns.load(.acquire) > 0 and wait_ms < 5000) {
+                    std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+                    wait_ms += 10;
+                }
+            }
+
             var listener = self.address.listen(io, .{ .kernel_backlog = 128 }) catch |err| {
                 log.err("GraphQL 鉴权代理绑定失败: {s}", .{@errorName(err)});
                 self.proxy_ready.store(true, .release);
@@ -269,12 +311,31 @@ pub fn start(alloc: std.mem.Allocator, cfg: *const config.GraphQLConfig, ctx: Co
             self.proxy_ok.store(true, .release);
             self.proxy_ready.store(true, .release);
 
-            var http_client: std.http.Client = .{ .allocator = self.allocator, .io = io };
-            defer http_client.deinit();
             while (self.proxy_running.load(.acquire)) {
                 const stream = listener.accept(io) catch break;
-                self.handleProxyClient(io, &http_client, stream);
+                if (self.active_proxy_conns.load(.monotonic) >= MAX_PROXY_CONNECTIONS) {
+                    log.warn("GraphQL 代理并发连接数已达上限 ({d})，拒绝新连接", .{MAX_PROXY_CONNECTIONS});
+                    stream.close(io);
+                    continue;
+                }
+                _ = self.active_proxy_conns.fetchAdd(1, .acq_rel);
+                const t = std.Thread.spawn(.{}, @This().handleProxyClientWorker, .{ self, io, stream }) catch |err| {
+                    log.warn("GraphQL 代理工作线程创建失败: {s}", .{@errorName(err)});
+                    _ = self.active_proxy_conns.fetchSub(1, .release);
+                    stream.close(io);
+                    continue;
+                };
+                t.detach();
             }
+        }
+
+        fn handleProxyClientWorker(self: *@This(), base_io: std.Io, stream: std.Io.net.Stream) void {
+            defer _ = self.active_proxy_conns.fetchSub(1, .release);
+            var timed_vtable: std.Io.VTable = undefined;
+            const conn_io = http_server.installHttpIoTimeouts(base_io, &timed_vtable, PROXY_IO_TIMEOUT_MS, PROXY_IO_TIMEOUT_MS);
+            var http_client: std.http.Client = .{ .allocator = self.allocator, .io = conn_io };
+            defer http_client.deinit();
+            self.handleProxyClient(conn_io, &http_client, stream);
         }
 
         fn handleProxyClient(self: *@This(), io: std.Io, http_client: *std.http.Client, stream: std.Io.net.Stream) void {
@@ -283,19 +344,27 @@ pub fn start(alloc: std.mem.Allocator, cfg: *const config.GraphQLConfig, ctx: Co
             var write_buf: [65536]u8 = undefined;
             var stream_reader = stream.reader(io, &read_buf);
             var stream_writer = stream.writer(io, &write_buf);
-            var http_server = std.http.Server.init(&stream_reader.interface, &stream_writer.interface);
+            var http_server_inst = std.http.Server.init(&stream_reader.interface, &stream_writer.interface);
 
-            var request = http_server.receiveHead() catch return;
+            var request = http_server_inst.receiveHead() catch return;
             const target = request.head.target;
+            if (!isValidProxyTarget(target)) {
+                request.respond("{\"error\":\"Bad Request\"}", .{
+                    .status = .bad_request,
+                    .extra_headers = &.{.{ .name = "Content-Type", .value = "application/json" }},
+                }) catch {};
+                return;
+            }
             const path_end = std.mem.indexOfScalar(u8, target, '?') orelse target.len;
             const path = target[0..path_end];
             const method = request.head.method;
+            const cors_origin = http_server.resolveCorsOrigin(self.cors_origins, request.head_buffer);
 
             if (method == .OPTIONS) {
                 request.respond("", .{
                     .status = .no_content,
                     .extra_headers = &.{
-                        .{ .name = "Access-Control-Allow-Origin", .value = "*" },
+                        .{ .name = "Access-Control-Allow-Origin", .value = cors_origin },
                         .{ .name = "Access-Control-Allow-Methods", .value = "GET, POST, OPTIONS" },
                         .{ .name = "Access-Control-Allow-Headers", .value = "Content-Type, Authorization" },
                     },
@@ -318,6 +387,15 @@ pub fn start(alloc: std.mem.Allocator, cfg: *const config.GraphQLConfig, ctx: Co
                     .extra_headers = &.{.{ .name = "Content-Type", .value = "application/json" }},
                 }) catch {};
                 return;
+            }
+            if (request.head.content_length) |cl| {
+                if (cl > 1024 * 1024) {
+                    request.respond("{\"error\":\"Payload Too Large\"}", .{
+                        .status = .payload_too_large,
+                        .extra_headers = &.{.{ .name = "Content-Type", .value = "application/json" }},
+                    }) catch {};
+                    return;
+                }
             }
 
             var body_buf: [4096]u8 = undefined;
@@ -357,7 +435,7 @@ pub fn start(alloc: std.mem.Allocator, cfg: *const config.GraphQLConfig, ctx: Co
                 .status = result.status,
                 .extra_headers = &.{
                     .{ .name = "Content-Type", .value = content_type },
-                    .{ .name = "Access-Control-Allow-Origin", .value = "*" },
+                    .{ .name = "Access-Control-Allow-Origin", .value = cors_origin },
                 },
             }) catch {};
         }
@@ -373,10 +451,12 @@ pub fn start(alloc: std.mem.Allocator, cfg: *const config.GraphQLConfig, ctx: Co
         .ctx_ptr = ctx_ptr,
         .rate_limiter = rate_limiter,
         .api_token = token_copy,
+        .cors_origins = cors_copy,
         .internal_port = internal_port,
         .proxy_running = std.atomic.Value(bool).init(false),
         .proxy_ready = std.atomic.Value(bool).init(false),
         .proxy_ok = std.atomic.Value(bool).init(false),
+        .active_proxy_conns = std.atomic.Value(u32).init(0),
         .proxy_io = undefined,
         .proxy_listener = null,
         .gate = undefined,
@@ -587,7 +667,7 @@ fn attachResolvers(schema_def: *zg.schema.Schema) void {
                 const address: ?[]const u8 = if (args.get("address")) |av| (if (av.data == .string) av.data.string else null) else null;
 
                 const json_str = try c.database.queryEventLogs(contract_name, event_name, block_from, block_to, null, address, limit, offset, true);
-                defer alloc.free(json_str);
+                defer c.database.alloc.free(json_str);
 
                 const parsed = try std.json.parseFromSlice(std.json.Value, alloc, json_str, .{});
                 defer parsed.deinit();
@@ -700,13 +780,19 @@ fn attachResolvers(schema_def: *zg.schema.Schema) void {
                 const data = try abi.encodeFunctionCall(alloc, method, call_args);
                 defer alloc.free(data);
 
-                // Check call cache
-                const cache_key = try std.fmt.allocPrint(alloc, "{s}:{s}:{?d}", .{ to, data, block_number });
-                defer alloc.free(cache_key);
+                // Check call cache: 仅缓存明确指定历史区块号的 eth_call，
+                // "latest"（block_number == null）属于动态状态，不写入永不过期的持久化缓存。
+                const cache_key: ?[]u8 = if (shouldCacheEthCall(block_number))
+                    try std.fmt.allocPrint(alloc, "{s}:{s}:{d}", .{ to, data, block_number.? })
+                else
+                    null;
+                defer if (cache_key) |k| alloc.free(k);
 
-                if (try c.database.getCachedCall(cache_key)) |cached| {
-                    defer alloc.free(cached);
-                    return zg.Value.fromString(alloc, cached);
+                if (cache_key) |k| {
+                    if (try c.database.getCachedCall(k)) |cached| {
+                        defer c.database.alloc.free(cached);
+                        return zg.Value.fromString(alloc, try alloc.dupe(u8, cached));
+                    }
                 }
 
                 // Execute eth_call
@@ -714,7 +800,7 @@ fn attachResolvers(schema_def: *zg.schema.Schema) void {
                     log.warn("eth_call 失败 {s}.{s}: {s}", .{ contract_name, method, @errorName(err) });
                     return zg.Value.fromNull(alloc);
                 };
-                defer alloc.free(result_hex);
+                defer c.rpc.alloc.free(result_hex);
 
                 // Decode result: look up the real return type from the contract ABI
                 // (fallback to "uint256" for unknown/constructor-style signatures).
@@ -727,26 +813,31 @@ fn attachResolvers(schema_def: *zg.schema.Schema) void {
                 // 多个返回值拼成最外层元组，直接展开。单个动态结构体先读偏移。
                 const decoded = decoded: {
                     const f = fn_def orelse break :decoded try abi.decodeCallResult(alloc, "uint256", result_hex);
+                    const owned_t = f.returnType(alloc);
+                    defer if (owned_t) |t| alloc.free(t);
+                    const t = owned_t orelse "uint256";
                     if (f.outputs.len <= 1) {
-                        const t = f.returnType(alloc) orelse "uint256";
                         break :decoded try abi.decodeSingleOutput(alloc, t, result_hex);
                     }
-                    const t = f.returnType(alloc) orelse "uint256";
-                    defer alloc.free(t);
                     break :decoded try abi.decodeCallResult(alloc, t, result_hex);
                 };
                 defer alloc.free(decoded);
 
-                // Cache result
-                const bn: u64 = block_number orelse 0;
-                c.database.setCachedCall(cache_key, decoded, bn) catch |e| {
-                    log.warn("缓存 eth_call 结果失败: {s}", .{@errorName(e)});
-                };
+                // Cache result (historical block only)
+                if (cache_key) |k| {
+                    c.database.setCachedCall(k, decoded, block_number.?) catch |e| {
+                        log.warn("缓存 eth_call 结果失败: {s}", .{@errorName(e)});
+                    };
+                }
 
                 return zg.Value.fromString(alloc, try alloc.dupe(u8, decoded));
             }
         }.resolve;
     }
+}
+
+fn shouldCacheEthCall(block_number: ?u64) bool {
+    return block_number != null;
 }
 
 fn isValidMethodSignature(sig: []const u8) bool {
@@ -776,6 +867,11 @@ test "graphql: 纯函数校验逻辑" {
     try std.testing.expect(!isValidMethodSignature(""));
     try std.testing.expect(!isValidMethodSignature("balanceOf(address); DROP TABLE x"));
     try std.testing.expect(!isValidMethodSignature("balanceOf(address) OR 1=1"));
+
+    // shouldCacheEthCall — 仅明确指定历史区块号时才写持久化 call_cache
+    try std.testing.expect(!shouldCacheEthCall(null));
+    try std.testing.expect(shouldCacheEthCall(0));
+    try std.testing.expect(shouldCacheEthCall(12345));
 }
 
 test "graphql: schema 构建与 resolver 挂载" {
@@ -983,4 +1079,96 @@ test "graphql stop 能从堵住的 accept 返回" {
     _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
     const elapsed = @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000) - started;
     try std.testing.expect(elapsed < 2000);
+}
+
+test "isValidProxyTarget 拦截 SSRF authority 注入与控制字符" {
+    try std.testing.expect(isValidProxyTarget("/graphql"));
+    try std.testing.expect(isValidProxyTarget("/graphql?query=%7Bhealth%7D"));
+    try std.testing.expect(isValidProxyTarget("/graphql/playground"));
+    try std.testing.expect(!isValidProxyTarget(""));
+    try std.testing.expect(!isValidProxyTarget("@evil.com/graphql"));
+    try std.testing.expect(!isValidProxyTarget("//evil.com/graphql"));
+    try std.testing.expect(!isValidProxyTarget("http://evil.com/graphql"));
+    try std.testing.expect(!isValidProxyTarget("/graphql\r\nX-Inject: 1"));
+    try std.testing.expect(!isValidProxyTarget("/graphql\\evil"));
+}
+
+test "GraphQL contractCall 缓存命中安全复制不触发 UAF" {
+    const alloc = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var db_cfg = config.DatabaseConfig{
+        .db_type = "sqlite",
+        .db_name = ":memory:",
+        .wal_mode = false,
+        .busy_timeout_ms = 1000,
+        .max_connections = 1,
+    };
+    var database = try db.Client.init(alloc, &db_cfg);
+    defer database.deinit();
+    try database.migrate();
+
+    const rpc_cfg = config.RpcConfig{
+        .url = "http://127.0.0.1:1",
+        .retry_count = 1,
+        .retry_delay_ms = 10,
+        .request_timeout_ms = 50,
+        .max_concurrent = 4,
+    };
+    var rpc_client = eth_rpc.Client.init(alloc, io, &rpc_cfg);
+    defer rpc_client.deinit();
+
+    const to = "0x0000000000000000000000000000000000000001";
+    const contract_cfg = config.ContractConfig{
+        .name = "Token",
+        .address = to,
+        .abi_path = "",
+        .events = &.{},
+        .from_block = 0,
+        .start_block = null,
+        .poll_interval_ms = null,
+        .max_reorg_depth = null,
+        .block_batch_size = null,
+        .filters = &.{},
+    };
+    var idx = try indexer.Indexer.init(alloc, io, &rpc_client, &database, &contract_cfg, 0, false, "ethereum", null, null);
+    defer idx.deinit();
+
+    const data = try abi.encodeFunctionCall(alloc, "totalSupply()", &.{});
+    defer alloc.free(data);
+    const key = try std.fmt.allocPrint(alloc, "{s}:{s}:{d}", .{ to, data, @as(u64, 100) });
+    defer alloc.free(key);
+    try database.setCachedCall(key, "999000", 100);
+
+    var schema_def = try Builder.init(alloc);
+    defer schema_def.deinit();
+    attachResolvers(&schema_def);
+
+    var shutdown = std.atomic.Value(bool).init(false);
+    var idx_list = [_]*indexer.Indexer{&idx};
+    var ctx = Context{
+        .database = &database,
+        .indexers = &idx_list,
+        .chain = "ethereum",
+        .shutdown_flag = &shutdown,
+        .rpc = &rpc_client,
+    };
+
+    // 用独立 ArenaAllocator 作为 resolver 分配器，验证不会跨分配器 free 或 UAF
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const res_alloc = arena.allocator();
+
+    var query_args = std.StringHashMap(zg.Value).init(res_alloc);
+    try query_args.put("contract", zg.Value.fromString(res_alloc, "Token"));
+    try query_args.put("method", zg.Value.fromString(res_alloc, "totalSupply()"));
+    try query_args.put("blockNumber", zg.Value.fromInt(res_alloc, 100));
+
+    const field = schema_def.query_type.kind.object.fields.get("contractCall").?;
+    const resolve_fn = field.resolve.?;
+
+    const val = try resolve_fn(&ctx, res_alloc, zg.Value.fromNull(res_alloc), query_args);
+    try std.testing.expectEqualStrings("999000", val.data.string);
 }

@@ -28,6 +28,7 @@ pub const js_engine = @import("js_engine.zig");
 pub const user_schema = @import("user_schema.zig");
 pub const chain_clients = @import("chain_clients.zig");
 pub const log_cache = @import("log_cache.zig");
+pub const block_interval = @import("block_interval.zig");
 
 test {
     _ = config;
@@ -53,4 +54,5 @@ test {
     _ = user_schema;
     _ = chain_clients;
     _ = log_cache;
+    _ = block_interval;
 }

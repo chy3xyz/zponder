@@ -1568,6 +1568,54 @@ pub const Client = struct {
         return std.fmt.parseInt(u64, result.get(0, 0), 10) catch null;
     }
 
+    /// 按链共享的已落库区块 hash（来自 `blocks` 表）。命中后同链其它合约不必重复发 `eth_getBlockByNumber`。
+    pub fn getChainBlockHash(self: *Client, chain: []const u8, block_number: u64) !?[]u8 {
+        self.guardEnter();
+        defer self.guardLeave();
+        if (chain.len == 0) return null;
+        if (self.backend_type == .rocksdb) return self.getChainBlockHashRocks(chain, block_number);
+        if (self.backend_type == .postgresql) return self.getChainBlockHashPG(chain, block_number);
+        const sql = "SELECT block_hash FROM blocks WHERE chain = ? AND block_number = ?;";
+        var stmt: ?*c.sqlite3_stmt = null;
+        if (c.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        if (c.sqlite3_bind_text(stmt, 1, chain.ptr, @intCast(chain.len), c.SQLITE_STATIC) != c.SQLITE_OK) return error.BindFailed;
+        if (c.sqlite3_bind_int64(stmt, 2, @intCast(block_number)) != c.SQLITE_OK) return error.BindFailed;
+        if (c.sqlite3_step(stmt) != c.SQLITE_ROW) return null;
+        const hash = std.mem.sliceTo(c.sqlite3_column_text(stmt, 0), 0);
+        if (hash.len == 0) return null;
+        return try self.alloc.dupe(u8, hash);
+    }
+
+    fn getChainBlockHashRocks(self: *Client, chain: []const u8, block_number: u64) !?[]u8 {
+        var key_buf: [192]u8 = undefined;
+        const key = try std.fmt.bufPrint(&key_buf, "b:{s}:{d:0>20}", .{ chain, block_number });
+        const raw = (try self.rocks.?.get(key)) orelse return null;
+        defer self.alloc.free(raw);
+        const parsed = std.json.parseFromSlice(std.json.Value, self.alloc, raw, .{}) catch return null;
+        defer parsed.deinit();
+        const obj = switch (parsed.value) {
+            .object => |o| o,
+            else => return null,
+        };
+        const h = obj.get("block_hash") orelse return null;
+        return switch (h) {
+            .string => |s| if (s.len == 0) null else try self.alloc.dupe(u8, s),
+            else => null,
+        };
+    }
+
+    fn getChainBlockHashPG(self: *Client, chain: []const u8, block_number: u64) !?[]u8 {
+        var block_buf: [21]u8 = undefined;
+        const block_str = try std.fmt.bufPrint(&block_buf, "{d}", .{block_number});
+        var result = try self.pgconn.?.execParams("SELECT block_hash FROM blocks WHERE chain = $1 AND block_number = $2;", &.{ chain, block_str });
+        defer result.deinit();
+        if (result.rows() == 0 or result.isNull(0, 0)) return null;
+        const hash = result.get(0, 0);
+        if (hash.len == 0) return null;
+        return try self.alloc.dupe(u8, hash);
+    }
+
     pub fn queryBlocks(
         self: *Client,
         chain: []const u8,
@@ -2503,6 +2551,14 @@ fn spansFromPg(alloc: std.mem.Allocator, result: *pg.PgResult) ![]log_cache.Bloc
             if (c.sqlite3_bind_int64(stmt, 2, @intCast(from_block)) != c.SQLITE_OK) return error.BindFailed;
             if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.ExecFailed;
         }
+        {
+            const sql = "DELETE FROM call_cache WHERE block_number >= ?;";
+            var stmt: ?*c.sqlite3_stmt = null;
+            if (c.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != c.SQLITE_OK) return error.PrepareFailed;
+            defer _ = c.sqlite3_finalize(stmt);
+            if (c.sqlite3_bind_int64(stmt, 1, @intCast(from_block)) != c.SQLITE_OK) return error.BindFailed;
+            if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.ExecFailed;
+        }
         try self.deleteRawLogsFrom(contract_address, from_block, std.math.maxInt(u64));
         try self.exec("COMMIT;");
     }
@@ -3195,6 +3251,11 @@ fn spansFromPg(alloc: std.mem.Allocator, result: *pg.PgResult) ![]log_cache.Bloc
         {
             const sql = "DELETE FROM blocks WHERE chain = $1 AND block_number >= $2;";
             var result = try self.pgconn.?.execParams(sql, &.{ chain, block_str });
+            defer result.deinit();
+        }
+        {
+            const sql = "DELETE FROM call_cache WHERE block_number >= $1;";
+            var result = try self.pgconn.?.execParams(sql, &.{block_str});
             defer result.deinit();
         }
         try self.deleteRawLogsFrom(contract_address, from_block, std.math.maxInt(u64));
@@ -5298,4 +5359,48 @@ test "log cache 空区间记为已覆盖，重组裁掉分叉点之后" {
     try client.exec("INSERT INTO sync.chain_log_ranges(chain, address, from_block, to_block) VALUES ('ethereum', '0xold', 1, 9);");
     try client.migrate();
     try std.testing.expect(!try client.hasLogCoverage("ethereum", "0xold", "*", 1, 9));
+}
+
+test "getChainBlockHash 复用 blocks 表，rollbackFromBlock 级联清理 call_cache" {
+    const alloc = std.testing.allocator;
+    const cfg = DatabaseConfig{
+        .db_type = "sqlite",
+        .db_name = ":memory:",
+        .wal_mode = false,
+        .busy_timeout_ms = 1000,
+        .max_connections = 1,
+    };
+    var client = try Client.init(alloc, &cfg);
+    defer client.deinit();
+    try client.migrate();
+
+    try client.upsertBlock(.{
+        .chain = "ethereum",
+        .block_number = 100,
+        .block_hash = "0xhash100",
+        .timestamp = 1700000100,
+        .miner = "0x0",
+        .gas_used = 1,
+        .gas_limit = 2,
+        .base_fee_per_gas = "0x0",
+        .transaction_count = 0,
+    });
+    const h = (try client.getChainBlockHash("ethereum", 100)) orelse return error.TestUnexpectedResult;
+    defer alloc.free(h);
+    try std.testing.expectEqualStrings("0xhash100", h);
+    try std.testing.expect((try client.getChainBlockHash("bsc", 100)) == null);
+    try std.testing.expect((try client.getChainBlockHash("", 100)) == null);
+
+    try client.setCachedCall("0xabc:0x1234:99", "old_val", 99);
+    try client.setCachedCall("0xabc:0x1234:100", "fork_val", 100);
+    try client.setCachedCall("0xabc:0x1234:105", "after_val", 105);
+
+    try client.rollbackFromBlock("0xabc", "test", &.{}, 100, "ethereum");
+
+    const kept = (try client.getCachedCall("0xabc:0x1234:99")) orelse return error.TestUnexpectedResult;
+    defer alloc.free(kept);
+    try std.testing.expectEqualStrings("old_val", kept);
+    try std.testing.expect((try client.getCachedCall("0xabc:0x1234:100")) == null);
+    try std.testing.expect((try client.getCachedCall("0xabc:0x1234:105")) == null);
+    try std.testing.expect((try client.getChainBlockHash("ethereum", 100)) == null);
 }

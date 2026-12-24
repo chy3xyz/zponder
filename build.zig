@@ -20,6 +20,17 @@ fn getVersionFromZon(b: *std.Build) []const u8 {
     return b.dupe(rest[0..end]);
 }
 
+fn detectPgConfigDir(b: *std.Build, flag: []const u8) ?[]const u8 {
+    if (!std.process.can_spawn) return null;
+    const argv = &.{ "pg_config", flag };
+    var out_code: u8 = 0;
+    const stdout = b.runAllowFail(argv, &out_code, .ignore) catch return null;
+    if (out_code != 0) return null;
+    const trimmed = std.mem.trim(u8, stdout, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    return b.dupe(trimmed);
+}
+
 /// 条件路径表按需加入编译单元：`anytype` 同时适配 TranslateC 与 Module
 /// （两者都有 `addIncludePath`；`addLibraryPath` 只有 Module 有）。
 fn addIncludePaths(compile: anytype, paths: []const []const u8) void {
@@ -28,6 +39,10 @@ fn addIncludePaths(compile: anytype, paths: []const []const u8) void {
 
 fn addLibraryPaths(compile: *std.Build.Module, paths: []const []const u8) void {
     for (paths) |p| compile.addLibraryPath(.{ .cwd_relative = p });
+}
+
+fn addRPaths(compile: *std.Build.Module, paths: []const []const u8) void {
+    for (paths) |p| compile.addRPath(.{ .cwd_relative = p });
 }
 
 pub fn build(b: *std.Build) void {
@@ -68,7 +83,12 @@ pub fn build(b: *std.Build) void {
         "/opt/homebrew/opt/rocksdb/include",
         "/usr/local/opt/rocksdb/include",
     } else &.{};
-    const pg_include_paths: []const []const u8 = if (is_macos) &.{
+    const detected_pg_inc = if (postgres) detectPgConfigDir(b, "--includedir") else null;
+    const detected_pg_lib = if (postgres) detectPgConfigDir(b, "--libdir") else null;
+
+    const pg_include_paths: []const []const u8 = if (detected_pg_inc) |p|
+        &.{p}
+    else if (is_macos) &.{
         "/opt/homebrew/opt/libpq/include",
         "/usr/local/opt/libpq/include",
     } else &.{
@@ -90,7 +110,9 @@ pub fn build(b: *std.Build) void {
     } else if (is_macos) &.{
         "/usr/local/opt/rocksdb/lib",
     } else &.{};
-    const pg_lib_paths: []const []const u8 = if (is_macos and is_arm64) &.{
+    const pg_lib_paths: []const []const u8 = if (detected_pg_lib) |p|
+        &.{p}
+    else if (is_macos and is_arm64) &.{
         "/opt/homebrew/opt/libpq/lib",
     } else if (is_macos) &.{
         "/usr/local/opt/libpq/lib",
@@ -138,7 +160,10 @@ pub fn build(b: *std.Build) void {
     if (postgres) addIncludePaths(mod, pg_include_paths);
     addLibraryPaths(mod, lib_paths);
     if (rocksdb) addLibraryPaths(mod, rocksdb_lib_paths);
-    if (postgres) addLibraryPaths(mod, pg_lib_paths);
+    if (postgres) {
+        addLibraryPaths(mod, pg_lib_paths);
+        addRPaths(mod, pg_lib_paths);
+    }
     mod.link_libc = true;
 
     const exe = b.addExecutable(.{
@@ -164,7 +189,10 @@ pub fn build(b: *std.Build) void {
     if (postgres) addIncludePaths(exe.root_module, pg_include_paths);
     addLibraryPaths(exe.root_module, lib_paths);
     if (rocksdb) addLibraryPaths(exe.root_module, rocksdb_lib_paths);
-    if (postgres) addLibraryPaths(exe.root_module, pg_lib_paths);
+    if (postgres) {
+        addLibraryPaths(exe.root_module, pg_lib_paths);
+        addRPaths(exe.root_module, pg_lib_paths);
+    }
     exe.root_module.link_libc = true;
 
     b.installArtifact(exe);

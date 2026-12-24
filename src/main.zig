@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 const config = @import("config.zig");
 const log = @import("log.zig");
@@ -17,6 +18,8 @@ const eb = @import("event_bus.zig");
 const webhook = @import("webhook.zig");
 const chain_clients = @import("chain_clients.zig");
 const user_schema = @import("user_schema.zig");
+const block_interval = @import("block_interval.zig");
+const utils = @import("utils.zig");
 
 var g_running = std.atomic.Value(bool).init(true);
 
@@ -156,12 +159,50 @@ fn validateThenStartIndexers(
     while (i < indexer_count) : (i += 1) try start_one(ctx, i);
 }
 
+pub const exit_fatal: u8 = 1;
+pub const exit_tempfail: u8 = 75;
+
+/// 按错误性质区分进程退出码（Ponder v0.12 惯例）：
+/// - 75 (`EX_TEMPFAIL`)：瞬时/可重试错误（RPC、网络、超时、熔断、数据库忙/连接错误），
+///   便于进程守护或容器编排器自动退避重启；
+/// - 1：致命/配置/逻辑错误（配置非法、文件缺失、不支持的后端、OOM 等）。
+pub fn exitCodeForError(err: anyerror) u8 {
+    return switch (err) {
+        error.CircuitBreakerOpen,
+        error.CircuitOpen,
+        error.RpcBusy,
+        error.RpcError,
+        error.RpcLimitExceeded,
+        error.HttpError,
+        error.ConnectionRefused,
+        error.ConnectionTimedOut,
+        error.ConnectionResetByPeer,
+        error.NetworkUnreachable,
+        error.HostUnreachable,
+        error.TemporaryNameServerFailure,
+        error.NameServerFailure,
+        error.EndOfStream,
+        error.BrokenPipe,
+        error.Timeout,
+        error.WouldBlock,
+        error.ReadFailed,
+        error.WriteFailed,
+        error.ExecFailed,
+        error.OpenFailed,
+        error.DatabaseOpenFailed,
+        error.ConnectionFailed,
+        error.Busy,
+        => exit_tempfail,
+        else => exit_fatal,
+    };
+}
+
 /// 子命令把失败细节写进日志后，统一由这里负责把退出码置为非 0，并且**不**让 main
 /// 返回 error —— 这类失败（配置写错、目录建不了）属于用户/环境问题，不需要 Zig 的
 /// 错误返回栈。走 catch 也意味着子命令自身的 defer 已正常展开（日志在退出前 flush）。
 fn exitOnFailure(result: anyerror!void) void {
-    result catch {
-        std.process.exit(1);
+    result catch |err| {
+        std.process.exit(exitCodeForError(err));
     };
 }
 
@@ -194,10 +235,10 @@ pub fn main(init: std.process.Init) !void {
                 "SQLite";
             const ver_msg = try std.fmt.allocPrint(alloc,
                 \\zponder v{s} (commit: {s})
-                \\Built with Zig 0.17.0
+                \\Built with Zig {s}
                 \\Features: QuickJS, {s}, GraphQL, Webhook Queue, SSE Streaming, WSS Subscribe
                 \\
-            , .{ build_options.version, build_options.git_commit, storage });
+            , .{ build_options.version, build_options.git_commit, builtin.zig_version_string, storage });
             defer alloc.free(ver_msg);
             std.Io.File.stdout().writeStreamingAll(init.io, ver_msg) catch {};
             return;
@@ -226,6 +267,13 @@ pub fn main(init: std.process.Init) !void {
             exitOnFailure(cmdCheck(alloc, init.io, config_path));
             return;
         }
+        if (std.mem.eql(u8, arg, "serve")) {
+            if (arg_idx + 1 < args.len and (std.mem.eql(u8, args[arg_idx + 1], "-c") or std.mem.eql(u8, args[arg_idx + 1], "--config"))) {
+                if (arg_idx + 2 < args.len) config_path = args[arg_idx + 2];
+            }
+            exitOnFailure(cmdServe(alloc, init.io, config_path));
+            return;
+        }
         if (std.mem.eql(u8, arg, "install")) {
             exitOnFailure(cmdInstall(alloc, init.io));
             return;
@@ -239,6 +287,7 @@ pub fn main(init: std.process.Init) !void {
                 \\
                 \\子命令:
                 \\  start                        启动索引器服务 (默认)
+                \\  serve                        仅启动只读 HTTP/GraphQL API 服务 (不运行索引器)
                 \\  add-script <名称> [--json]    生成业务脚本模版 (存入 ./handlers/)
                 \\  check                        校验配置文件、RPC 连接与数据库 Migration
                 \\  dev                          开发调试模式运行 (输出 Debug 日志与 Handler 扫描)
@@ -271,7 +320,9 @@ pub fn main(init: std.process.Init) !void {
     defer log.deinit(alloc, init.io);
 
     log.info("🚀 启动 zponder v{s} ({s})", .{ build_options.version, build_options.git_commit });
-    log.info("RPC: {s}, 数据库: {s}", .{ cfg.rpc.url, cfg.database.db_type });
+    const safe_rpc_url = utils.redactUrl(alloc, cfg.rpc.url) catch null;
+    defer if (safe_rpc_url) |u| alloc.free(u);
+    log.info("RPC: {s}, 数据库: {s}", .{ safe_rpc_url orelse "***", cfg.database.db_type });
 
     // 启动期 fail-fast：RocksDB 没有 template_addresses（携转约束 2）
     try checkTemplateBackendSupport(&cfg);
@@ -417,6 +468,7 @@ pub fn main(init: std.process.Init) !void {
                 .abi_path = abi_path,
                 .events = t.events,
                 .from_block = t.from_block,
+                .end_block = t.end_block,
                 .start_block = null,
                 .poll_interval_ms = t.poll_interval_ms,
                 .max_reorg_depth = null,
@@ -511,13 +563,33 @@ pub fn main(init: std.process.Init) !void {
     // 正常退出路径的 stopChildren 可重复调用，之后的 fm.deinit 仍负责 join 与释放。
     defer if (factory_manager) |*fm| fm.stopChildren();
 
-    // ponder.db 必须在加载 handler 前注入：脚本顶层常以 ponder.db 建投影表
+    // ponder.db / ponder.rpc 必须在加载 handler 前注入：脚本顶层常以 ponder.db 建投影表
     js_eng.setDb(&database);
+    js_eng.setRpcPool(&rpc_pool, cfg.chains);
+    if (rpc_pool.clients.len > 0) js_eng.setRpc(&rpc_pool.clients[0]);
     script_eng.setWebhook(webhook_mgr);
     script_eng.loadDirectory("./handlers") catch {};
     script_eng.loadDirectory("./examples/handlers") catch {};
     js_eng.loadDirectory("./handlers") catch {};
     js_eng.loadDirectory("./examples/handlers") catch {};
+
+    // [[blocks]] 区块间隔调度器：defer 晚于 js_eng/database/rpc_pool 注册，退出时先 stop+join。
+    var block_runners: std.ArrayList(block_interval.Runner) = .empty;
+    defer {
+        for (block_runners.items) |*br| br.deinit();
+        block_runners.deinit(alloc);
+    }
+    for (cfg.blocks) |*b| {
+        const runner = try block_interval.Runner.init(
+            alloc,
+            try rpc_pool.client(cfg.chains, b.chain),
+            &database,
+            js_eng,
+            b,
+            try chain_clients.resolvedName(cfg.chains, b.chain),
+        );
+        try block_runners.append(alloc, runner);
+    }
 
     const CombinedHook = struct {
         script_eng: *script_engine.ScriptEngine,
@@ -567,6 +639,7 @@ pub fn main(init: std.process.Init) !void {
     };
     var starter = IndexerStarter{ .indexers = indexers.items };
     try validateThenStartIndexers(&cfg, &starter, IndexerStarter.startOne, indexers.items.len);
+    for (block_runners.items) |*br| try br.start();
 
     var server = http_server.Server.init(alloc, init.io, &cfg.http, &database, &query_cache, indexer_ptrs.items, cfg.queries, cfg.dashboards, &event_bus, js_eng);
     server.setUserTables(user_tables);
@@ -590,6 +663,7 @@ pub fn main(init: std.process.Init) !void {
             .chain = cfg.global.chain,
             .shutdown_flag = &graphql_shutdown,
             .rpc = try rpc_pool.client(cfg.chains, ""),
+            .cors_origins = cfg.http.cors_origins,
         };
         graphql_service = graphql.start(alloc, &cfg.graphql, gql_ctx, cfg.http.api_token) catch null;
         if (graphql_service) |*svc| {
@@ -624,7 +698,121 @@ pub fn main(init: std.process.Init) !void {
         log.info("工厂子索引器已停止", .{});
     }
     for (indexers.items) |*idx| idx.stop();
+    for (block_runners.items) |*br| br.stop();
     log.info("优雅退出完成", .{});
+}
+
+// ============================================================================
+// serve — 只读 HTTP/GraphQL API 服务（不启动索引器/工厂/区块调度）
+// ============================================================================
+
+fn cmdServe(alloc: std.mem.Allocator, io: std.Io, config_path: []const u8) !void {
+    var cfg = config.load(alloc, io, config_path) catch |e| {
+        const msg = std.fmt.allocPrint(alloc, "✗ 加载配置文件 [{s}] 失败: {any}\n", .{ config_path, e }) catch null;
+        if (msg) |m| {
+            defer alloc.free(m);
+            std.Io.File.stderr().writeStreamingAll(io, m) catch {};
+        }
+        return e;
+    };
+    defer cfg.deinit(alloc);
+
+    try log.init(alloc, io, cfg.global.log_level, if (cfg.global.log_file.len > 0) cfg.global.log_file else null);
+    defer log.deinit(alloc, io);
+
+    log.info("🚀 启动 zponder serve v{s} ({s})（只读 API 模式）", .{ build_options.version, build_options.git_commit });
+    log.info("数据库: {s}, HTTP: {s}:{d}", .{ cfg.database.db_type, cfg.http.host, cfg.http.port });
+
+    var query_cache = cache.Cache.init(alloc, 1000, 64 * 1024 * 1024);
+    defer query_cache.deinit();
+
+    var database = db.Client.init(alloc, &cfg.database) catch |e| {
+        log.err("✗ 数据库初始化失败: {any}", .{e});
+        return e;
+    };
+    defer database.deinit();
+    database.setCache(&query_cache);
+    database.migrate() catch |e| {
+        log.err("✗ 数据库结构检查失败: {any}", .{e});
+        return e;
+    };
+
+    var user_tables: []user_schema.Table = &.{};
+    defer if (user_tables.len > 0) user_schema.deinitTables(alloc, user_tables);
+    if (cfg.global.schema_path.len > 0) {
+        const schema_src = std.Io.Dir.cwd().readFileAlloc(io, cfg.global.schema_path, alloc, .limited(1024 * 1024)) catch |e| {
+            log.err("用户表定义读取失败 {s}: {any}", .{ cfg.global.schema_path, e });
+            return e;
+        };
+        defer alloc.free(schema_src);
+        user_tables = user_schema.apply(alloc, &database, schema_src) catch |e| {
+            log.err("用户表创建失败 {s}: {any}", .{ cfg.global.schema_path, e });
+            return e;
+        };
+        log.info("用户表已加载: {d} 张（{s}）", .{ user_tables.len, cfg.global.schema_path });
+    }
+
+    var rpc_pool = try chain_clients.Pool.init(alloc, io, &cfg);
+    defer rpc_pool.deinit();
+
+    var js_eng = try js_engine.JsEngine.init(alloc, io);
+    defer js_eng.deinit();
+    js_eng.setDb(&database);
+    js_eng.setRpcPool(&rpc_pool, cfg.chains);
+    if (rpc_pool.clients.len > 0) js_eng.setRpc(&rpc_pool.clients[0]);
+    js_eng.loadDirectory("./handlers") catch {};
+    js_eng.loadDirectory("./examples/handlers") catch {};
+
+    var event_bus = eb.EventBus.init(alloc);
+    defer event_bus.deinit();
+
+    const empty_indexers: []*indexer.Indexer = &.{};
+    var server = http_server.Server.init(alloc, io, &cfg.http, &database, &query_cache, empty_indexers, cfg.queries, cfg.dashboards, &event_bus, js_eng);
+    server.setUserTables(user_tables);
+    server.setConfiguredSchemas(cfg.contracts, cfg.templates);
+    defer server.deinit();
+    server.start() catch |e| {
+        log.err("✗ HTTP 服务启动失败 {s}:{d}: {any}（检查端口是否已被占用、host 是否为合法 IP 或域名）", .{ cfg.http.host, cfg.http.port, e });
+        return e;
+    };
+
+    var graphql_shutdown = std.atomic.Value(bool).init(false);
+    var graphql_service: ?graphql.Service = null;
+    defer if (graphql_service) |*svc| svc.stop(io);
+    if (cfg.graphql.enabled) {
+        const gql_ctx = graphql.Context{
+            .database = &database,
+            .indexers = empty_indexers,
+            .chain = cfg.global.chain,
+            .shutdown_flag = &graphql_shutdown,
+            .rpc = try rpc_pool.client(cfg.chains, ""),
+            .cors_origins = cfg.http.cors_origins,
+        };
+        graphql_service = graphql.start(alloc, &cfg.graphql, gql_ctx, cfg.http.api_token) catch null;
+        if (graphql_service) |*svc| {
+            var wait: u32 = 0;
+            while (wait < 50 and !svc.poke(io)) : (wait += 1) {
+                std.Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
+            }
+            setupSignals();
+        } else {
+            log.warn("GraphQL 服务启动失败", .{});
+        }
+    }
+
+    log.info("zponder serve 已就绪（只读 API 模式）...", .{});
+
+    while (g_running.load(.monotonic)) {
+        std.Io.sleep(io, std.Io.Duration.fromSeconds(1), .real) catch {};
+        if (graphql_shutdown.load(.acquire)) {
+            log.info("GraphQL 服务已退出，开始优雅关闭...", .{});
+            break;
+        }
+    }
+
+    log.info("收到终止信号，正在停止只读 API 服务...", .{});
+    server.stop();
+    log.info("zponder serve 已停止", .{});
 }
 
 // ============================================================================
@@ -806,12 +994,26 @@ fn cmdInstall(alloc: std.mem.Allocator, io: std.Io) !void {
     log.info("提示: 请确保 {s} 已经在系统的 PATH 环境变量中。", .{local_bin});
 }
 
+/// 校验 `zponder add-script <name>` 的脚本名，仅允许 `[A-Za-z0-9_-]`，防止路径穿越写到 `handlers/` 之外。
+fn isSafeScriptName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 128) return false;
+    for (name) |ch| {
+        if (!std.ascii.isAlphanumeric(ch) and ch != '_' and ch != '-') return false;
+    }
+    return true;
+}
+
 // ============================================================================
 // add-script — 生成业务 Handler 脚本模版
 // ============================================================================
 fn cmdAddScript(alloc: std.mem.Allocator, io: std.Io, name: []const u8, is_json: bool) !void {
     try log.init(alloc, io, "info", null);
     defer log.deinit(alloc, io);
+
+    if (!isSafeScriptName(name)) {
+        log.err("非法脚本名: '{s}'（仅允许字母、数字、下划线与连字符）", .{name});
+        return error.InvalidScriptName;
+    }
 
     var d = std.Io.Dir.cwd().openDir(io, "handlers", .{}) catch blk: {
         std.Io.Dir.cwd().createDir(io, "handlers", @enumFromInt(0o755)) catch |mk_err| {
@@ -1500,4 +1702,42 @@ test "check 查询干跑: SQLite 准备阶段拒绝错误列名" {
     try database.migrate();
 
     try std.testing.expectError(error.PrepareFailed, validateConfiguredQueries(alloc, &database, cfg.queries));
+}
+
+test "exitCodeForError: 瞬时/网络/DB 错误返回 75，配置/致命错误返回 1" {
+    // 瞬时可重试错误 → 75 (EX_TEMPFAIL)
+    try std.testing.expectEqual(exit_tempfail, exitCodeForError(error.CircuitBreakerOpen));
+    try std.testing.expectEqual(exit_tempfail, exitCodeForError(error.CircuitOpen));
+    try std.testing.expectEqual(exit_tempfail, exitCodeForError(error.RpcLimitExceeded));
+    try std.testing.expectEqual(exit_tempfail, exitCodeForError(error.WouldBlock));
+    try std.testing.expectEqual(exit_tempfail, exitCodeForError(error.RpcBusy));
+    try std.testing.expectEqual(exit_tempfail, exitCodeForError(error.RpcError));
+    try std.testing.expectEqual(exit_tempfail, exitCodeForError(error.HttpError));
+    try std.testing.expectEqual(exit_tempfail, exitCodeForError(error.ConnectionRefused));
+    try std.testing.expectEqual(exit_tempfail, exitCodeForError(error.ConnectionTimedOut));
+    try std.testing.expectEqual(exit_tempfail, exitCodeForError(error.ConnectionResetByPeer));
+    try std.testing.expectEqual(exit_tempfail, exitCodeForError(error.NetworkUnreachable));
+    try std.testing.expectEqual(exit_tempfail, exitCodeForError(error.TemporaryNameServerFailure));
+    try std.testing.expectEqual(exit_tempfail, exitCodeForError(error.EndOfStream));
+    try std.testing.expectEqual(exit_tempfail, exitCodeForError(error.BrokenPipe));
+    try std.testing.expectEqual(exit_tempfail, exitCodeForError(error.ExecFailed));
+    try std.testing.expectEqual(exit_tempfail, exitCodeForError(error.OpenFailed));
+    try std.testing.expectEqual(exit_tempfail, exitCodeForError(error.DatabaseOpenFailed));
+
+    // 配置/致命错误 → 1 (exit_fatal)
+    try std.testing.expectEqual(exit_fatal, exitCodeForError(error.InvalidConfig));
+    try std.testing.expectEqual(exit_fatal, exitCodeForError(error.FileNotFound));
+    try std.testing.expectEqual(exit_fatal, exitCodeForError(error.UnsupportedOperation));
+    try std.testing.expectEqual(exit_fatal, exitCodeForError(error.OutOfMemory));
+    try std.testing.expectEqual(exit_fatal, exitCodeForError(error.AbiNotFound));
+    try std.testing.expectEqual(exit_fatal, exitCodeForError(error.CheckFailed));
+}
+
+test "isSafeScriptName 拦截路径穿越" {
+    try std.testing.expect(isSafeScriptName("swap_alert"));
+    try std.testing.expect(isSafeScriptName("my-handler-1"));
+    try std.testing.expect(!isSafeScriptName(""));
+    try std.testing.expect(!isSafeScriptName("../evil"));
+    try std.testing.expect(!isSafeScriptName("sub/dir"));
+    try std.testing.expect(!isSafeScriptName("a\\b"));
 }

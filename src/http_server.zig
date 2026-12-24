@@ -16,7 +16,49 @@ const user_schema = @import("user_schema.zig");
 const build_options = @import("build_options");
 
 const MAX_CONCURRENT_CONNECTIONS = 256;
+const MAX_SSE_CONNECTIONS: u32 = 64;
 const MAX_BODY_SIZE = 1024 * 1024; // 1 MB
+
+/// `/ready` 允许的最大区块滞后：容忍新出块瞬间 1~2 块未同步，避免 K8s readinessProbe 抖动。
+pub const ready_max_lag: u64 = 2;
+
+/// `current_block` 是下一个待同步区块（`cursorAfterBlock(done) = done + 1`），
+/// 因此 `done == last_tip` 时 `current_block == last_tip + 1`（lag = 0）。
+pub fn computeLag(current_block: u64, last_tip: u64) u64 {
+    return if (current_block > last_tip) 0 else (last_tip - current_block) + 1;
+}
+
+/// 单个索引器的就绪判定：
+/// - 处于 `.error_state` 或 `.replaying` 时一律未就绪；
+/// - 若配置了 `end_block` 且已扫完闭区间（`current_block > end_block`），即使已停止也视为就绪；
+/// - 否则必须处于 `.running`，且已拿到链尖（或游标已超过 `from_block`），且滞后不超过 `ready_max_lag`。
+pub fn isIndexerReady(
+    status: indexer.IndexerState,
+    current_block: u64,
+    last_tip: u64,
+    from_block: u64,
+    end_block: ?u64,
+) bool {
+    if (status == .error_state or status == .replaying) return false;
+    if (end_block) |end_b| {
+        if (current_block > end_b) return true;
+    }
+    if (status != .running) return false;
+    if (last_tip == 0 and current_block <= from_block) return false;
+    return computeLag(current_block, last_tip) <= ready_max_lag;
+}
+
+/// 探针路径免 Bearer token（供 Kubernetes liveness/readinessProbe 及负载均衡探测）。
+pub fn isPublicProbePath(path: []const u8) bool {
+    return std.mem.eql(u8, path, "/health") or
+        std.mem.eql(u8, path, "/ready") or
+        std.mem.eql(u8, path, "/api/v1/ready");
+}
+
+fn routeAllowedForHttp(api_token: []const u8, path: []const u8, head_buffer: []const u8) bool {
+    if (isPublicProbePath(path)) return true;
+    return auth.routeAllowed(api_token, false, path, head_buffer);
+}
 
 /// `0` 表示这一方向不限时。单测传入 undefined io 时必须走这条，不能碰时钟。
 fn httpIoTimeout(ms: u32) std.Io.Timeout {
@@ -34,7 +76,7 @@ threadlocal var http_io_inner: std.Io = undefined;
 threadlocal var http_io_read_timeout: std.Io.Timeout = .none;
 threadlocal var http_io_write_timeout: std.Io.Timeout = .none;
 
-fn installHttpIoTimeouts(base: std.Io, vtable_slot: *std.Io.VTable, read_ms: u32, write_ms: u32) std.Io {
+pub fn installHttpIoTimeouts(base: std.Io, vtable_slot: *std.Io.VTable, read_ms: u32, write_ms: u32) std.Io {
     const read_to = httpIoTimeout(read_ms);
     const write_to = httpIoTimeout(write_ms);
     if (read_to == .none and write_to == .none) return base;
@@ -305,22 +347,80 @@ fn buildEventCacheKey(
     });
 }
 
+/// 校验 `/pages/:name` 的页面名，仅允许 `[A-Za-z0-9_-]`，防止路径穿越。
+pub fn isSafePageName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 128) return false;
+    for (name) |ch| {
+        if (!std.ascii.isAlphanumeric(ch) and ch != '_' and ch != '-') return false;
+    }
+    return true;
+}
+
+/// 构造自定义查询 `/queries/:name` 的无碰撞缓存键（所有维度带十进制长度前缀）。
+pub fn buildQueryCacheKey(
+    alloc: std.mem.Allocator,
+    query_name: []const u8,
+    param_names: []const []const u8,
+    param_values: []const []const u8,
+) ![]u8 {
+    var cache_key_buf = std.ArrayList(u8).empty;
+    errdefer cache_key_buf.deinit(alloc);
+    try cache_key_buf.print(alloc, "q:{d}:{s}:", .{ query_name.len, query_name });
+    const n = @min(param_names.len, param_values.len);
+    for (0..n) |idx| {
+        const k = param_names[idx];
+        const v = param_values[idx];
+        try cache_key_buf.print(alloc, "{d}:{s}={d}:{s}:", .{ k.len, k, v.len, v });
+    }
+    return try cache_key_buf.toOwnedSlice(alloc);
+}
+
 /// 序列化一条 SSE 事件的 `data:` 载荷（不含 `event:` 前缀与结尾空行）。
 /// `contract_address` 与事件表列名一致（REST `/events` 返回的行也是这个键）。
+/// 所有字符串字段均经 `utils.jsonEscapeString` 转义，防止不可信链上字符串导致 JSON 注入或 SSE 帧分裂。
 fn writeSsePayload(w: *std.Io.Writer, ev: *const eb.Event) !void {
-    try w.print("{{\"contract\":\"{s}\",\"contract_address\":\"{s}\",\"block_number\":{d},\"block_timestamp\":{d},\"tx_hash\":\"{s}\",\"log_index\":{d},\"fields\":{{", .{
-        ev.contract_name,
-        ev.contract_address,
+    try w.writeAll("{\"contract\":\"");
+    try utils.jsonEscapeString(w, ev.contract_name);
+    try w.writeAll("\",\"contract_address\":\"");
+    try utils.jsonEscapeString(w, ev.contract_address);
+    try w.print("\",\"block_number\":{d},\"block_timestamp\":{d},\"tx_hash\":\"", .{
         ev.block_number,
         ev.block_timestamp,
-        ev.tx_hash,
-        ev.log_index,
     });
+    try utils.jsonEscapeString(w, ev.tx_hash);
+    try w.print("\",\"log_index\":{d},\"fields\":{{", .{ev.log_index});
     for (ev.fields, 0..) |f, i| {
         if (i > 0) try w.writeByte(',');
-        try w.print("\"{s}\":\"{s}\"", .{ f.name, f.value });
+        try w.writeByte('"');
+        try utils.jsonEscapeString(w, f.name);
+        try w.writeAll("\":\"");
+        try utils.jsonEscapeString(w, f.value);
+        try w.writeByte('"');
     }
     try w.writeAll("}}");
+}
+
+/// 将事件名安全写入 SSE `event:` 行，剥离 CR/LF/控制字符，防止帧分裂注入。
+fn writeSanitizedSseEventName(w: *std.Io.Writer, name: []const u8) !void {
+    for (name) |ch| {
+        if (ch >= 0x20 and ch != 0x7f) {
+            try w.writeByte(ch);
+        }
+    }
+}
+
+/// 根据配置的 CORS 白名单与请求头解析允许的 `Access-Control-Allow-Origin` 值。
+pub fn resolveCorsOrigin(origins: []const []const u8, head_buffer: []const u8) []const u8 {
+    if (origins.len == 0) return "*";
+    if (origins.len == 1) return origins[0];
+
+    const origin_hdr = extractOriginHeader(head_buffer);
+    if (origin_hdr.len > 0) {
+        for (origins) |o| {
+            if (std.mem.eql(u8, o, origin_hdr)) return o;
+        }
+    }
+    return origins[0];
 }
 
 /// 全局令牌桶速率限制器
@@ -376,10 +476,13 @@ pub const Server = struct {
     event_bus: *eb.EventBus,
     js: ?*js_engine.JsEngine,
     user_tables: []const user_schema.Table = &.{},
+    configured_contracts: []const config.ContractConfig = &.{},
+    configured_templates: []const config.TemplateConfig = &.{},
     listen_socket: ?std.Io.net.Server,
     thread: ?std.Thread,
     running: std.atomic.Value(bool),
     active_connections: std.atomic.Value(u32),
+    active_sse_connections: std.atomic.Value(u32),
     rate_limiter: RateLimiter,
 
     pub fn init(
@@ -412,6 +515,7 @@ pub const Server = struct {
             .thread = null,
             .running = std.atomic.Value(bool).init(false),
             .active_connections = std.atomic.Value(u32).init(0),
+            .active_sse_connections = std.atomic.Value(u32).init(0),
             .rate_limiter = RateLimiter.init(rps, if (burst > 0) burst else rps),
         };
     }
@@ -437,6 +541,12 @@ pub const Server = struct {
         self.user_tables = tables;
     }
 
+    /// 注入只读 API 模式（`zponder serve`）的合约与模板元数据，使 `/events`、`/contracts`、`/schema` 在无索引器线程时仍可正常工作。
+    pub fn setConfiguredSchemas(self: *Server, contracts: []const config.ContractConfig, templates: []const config.TemplateConfig) void {
+        self.configured_contracts = contracts;
+        self.configured_templates = templates;
+    }
+
     pub fn start(self: *Server) !void {
         if (self.running.load(.monotonic)) return;
 
@@ -449,7 +559,7 @@ pub const Server = struct {
         self.thread = try std.Thread.spawn(.{}, Server.runLoop, .{self});
         log.info("HTTP 服务已启动: http://{s}:{d}", .{ self.config.host, self.config.port });
         if (self.config.api_token.len > 0) {
-            log.info("HTTP 鉴权已启用（GET /health 与 CORS 预检除外）", .{});
+            log.info("HTTP 鉴权已启用（GET /health、/ready、/api/v1/ready 与 CORS 预检除外）", .{});
         }
     }
 
@@ -550,7 +660,7 @@ pub const Server = struct {
             const body_reader = request.server.reader.bodyReader(&body_buf, request.head.transfer_encoding, request.head.content_length);
             var writer = std.Io.Writer.Allocating.init(self.alloc);
             defer writer.deinit();
-            _ = body_reader.stream(&writer.writer, std.Io.Limit.limited(10 * 1024 * 1024)) catch 0;
+            _ = body_reader.stream(&writer.writer, std.Io.Limit.limited(MAX_BODY_SIZE)) catch 0;
             body_storage = writer.toArrayList();
             req_body = body_storage.items;
         }
@@ -567,18 +677,26 @@ pub const Server = struct {
             .text => "text/plain; charset=utf-8",
         };
 
-        // 组装响应头：Content-Type + CORS + 自定义 headers
+        // 组装响应头：Content-Type + CORS + 自定义 headers（过滤非法字符防 CRLF 注入）
         var extra: std.ArrayList(std.http.Header) = .empty;
         defer extra.deinit(self.alloc);
         try extra.append(self.alloc, .{ .name = "Content-Type", .value = content_type });
         try extra.append(self.alloc, .{ .name = "Access-Control-Allow-Origin", .value = self.corsOrigin(request) });
         var i: usize = 0;
         while (i + 1 < resp.headers.items.len) : (i += 2) {
-            try extra.append(self.alloc, .{ .name = resp.headers.items[i], .value = resp.headers.items[i + 1] });
+            const hname = resp.headers.items[i];
+            const hval = resp.headers.items[i + 1];
+            if (!js_engine.JsEngine.isSafeHeaderName(hname) or !js_engine.JsEngine.isSafeHeaderValue(hval)) continue;
+            try extra.append(self.alloc, .{ .name = hname, .value = hval });
         }
 
+        const safe_status: std.http.Status = if (resp.status >= 100 and resp.status <= 599)
+            @enumFromInt(@as(u10, @intCast(resp.status)))
+        else
+            .internal_server_error;
+
         try request.respond(resp.body, .{
-            .status = @enumFromInt(resp.status),
+            .status = safe_status,
             .extra_headers = extra.items,
         });
         return true;
@@ -613,7 +731,8 @@ pub const Server = struct {
         }
 
         const path_end = std.mem.indexOfScalar(u8, target, '?') orelse target.len;
-        if (!auth.routeAllowed(self.config.api_token, false, target[0..path_end], request.head_buffer)) {
+        const path = target[0..path_end];
+        if (!routeAllowedForHttp(self.config.api_token, path, request.head_buffer)) {
             try self.sendJson(request, "{\"error\":\"Unauthorized\"}", .unauthorized);
             return;
         }
@@ -631,6 +750,8 @@ pub const Server = struct {
             try self.handlePagePath(request, "pages/kline.html");
         } else if (method == .GET and std.mem.eql(u8, target, "/health")) {
             try self.handleHealth(request);
+        } else if (method == .GET and (std.mem.eql(u8, path, "/ready") or std.mem.eql(u8, path, "/api/v1/ready"))) {
+            try self.handleReady(request);
         } else if (method == .GET and std.mem.eql(u8, target, "/sync_state")) {
             try self.handleSyncState(request);
         } else if (method == .GET and std.mem.startsWith(u8, target, "/user/")) {
@@ -662,19 +783,7 @@ pub const Server = struct {
 
     /// 根据配置和请求的 Origin 头返回允许的 CORS origin
     fn corsOrigin(self: *Server, request: *std.http.Server.Request) []const u8 {
-        const origins = self.config.cors_origins;
-        if (origins.len == 0) return "*";
-        if (origins.len == 1) return origins[0];
-
-        // 多个 origin 时，尝试从请求头中匹配
-        const origin_hdr = extractOriginHeader(request.head_buffer);
-        if (origin_hdr.len > 0) {
-            for (origins) |o| {
-                if (std.mem.eql(u8, o, origin_hdr)) return o;
-            }
-        }
-        // 不匹配时返回第一个配置 origin（避免反射攻击）
-        return origins[0];
+        return resolveCorsOrigin(self.config.cors_origins, request.head_buffer);
     }
 
     fn sendCorsResponse(self: *Server, request: *std.http.Server.Request, status: std.http.Status) !void {
@@ -763,10 +872,18 @@ pub const Server = struct {
         if (self.database.getAccountBalance(contract_address, decoded_account)) |balance| {
             defer if (balance) |b| self.alloc.free(b);
             if (balance) |b| {
-                var buf = std.ArrayList(u8).empty;
-                defer buf.deinit(self.alloc);
-                try buf.print(self.alloc, "{{\"contract\":\"{s}\",\"account\":\"{s}\",\"balance\":\"{s}\"}}", .{ contract_name, decoded_account, b });
-                try self.sendJson(request, buf.items, .ok);
+                var buf: std.Io.Writer.Allocating = .init(self.alloc);
+                defer buf.deinit();
+                try buf.writer.writeAll("{\"contract\":\"");
+                try utils.jsonEscapeString(&buf.writer, contract_name);
+                try buf.writer.writeAll("\",\"account\":\"");
+                try utils.jsonEscapeString(&buf.writer, decoded_account);
+                try buf.writer.writeAll("\",\"balance\":\"");
+                try utils.jsonEscapeString(&buf.writer, b);
+                try buf.writer.writeAll("\"}");
+                var list = buf.toArrayList();
+                defer list.deinit(self.alloc);
+                try self.sendJson(request, list.items, .ok);
             } else {
                 try self.sendJson(request, "{\"error\":\"account not found\"}", .not_found);
             }
@@ -790,12 +907,17 @@ pub const Server = struct {
             return;
         }
 
-        // 白名单校验：只允许已配置合约和事件
+        // 白名单校验：只允许已配置合约和事件（正常模式走运行中 indexers；serve 模式回退只读配置元数据）
         var found_contract = false;
         var found_event = false;
+        var matched_indexer: ?*indexer.Indexer = null;
+        var matched_state_key_buf: [160]u8 = undefined;
+        var matched_state_key: ?[]const u8 = null;
+
         for (self.indexers) |idx| {
             if (std.mem.eql(u8, idx.contract.name, contract_name)) {
                 found_contract = true;
+                matched_indexer = idx;
                 for (idx.contract.events) |evt| {
                     if (std.mem.eql(u8, evt, event_name)) {
                         found_event = true;
@@ -803,6 +925,36 @@ pub const Server = struct {
                     }
                 }
                 break;
+            }
+        }
+        if (!found_contract) {
+            for (self.configured_contracts) |cc| {
+                if (std.mem.eql(u8, cc.name, contract_name)) {
+                    found_contract = true;
+                    matched_state_key = cc.address;
+                    for (cc.events) |evt| {
+                        if (std.mem.eql(u8, evt, event_name)) {
+                            found_event = true;
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        if (!found_contract) {
+            for (self.configured_templates) |tc| {
+                if (std.mem.eql(u8, tc.name, contract_name)) {
+                    found_contract = true;
+                    matched_state_key = std.fmt.bufPrint(&matched_state_key_buf, "template:{s}", .{tc.name}) catch null;
+                    for (tc.events) |evt| {
+                        if (std.mem.eql(u8, evt, event_name)) {
+                            found_event = true;
+                            break;
+                        }
+                    }
+                    break;
+                }
             }
         }
         if (!found_contract or !found_event) {
@@ -815,21 +967,29 @@ pub const Server = struct {
         var params = try parseEventQueryParams(self.alloc, query);
         defer params.deinit(self.alloc);
 
-        // 计算当前同步区块
+        // 计算当前同步区块：serve 模式从 DB sync_state 读取实时水位，避免缓存停在 block=0 导致脏读
+        var use_cache = false;
         var current_sync_block: u64 = 0;
-        for (self.indexers) |idx| {
-            if (std.mem.eql(u8, idx.contract.name, contract_name)) {
-                current_sync_block = idx.getCurrentBlock();
-                break;
+        if (matched_indexer) |idx| {
+            current_sync_block = idx.getCurrentBlock();
+            use_cache = true;
+        } else if (matched_state_key) |sk| {
+            if (self.database.getSyncState(sk) catch null) |st| {
+                current_sync_block = st.last_synced_block;
+                self.database.alloc.free(st.contract_address);
+                self.database.alloc.free(st.status);
+                use_cache = true;
             }
         }
 
         const cache_key = try buildEventCacheKey(self.alloc, contract_name, event_name, params.block_from, params.block_to, params.tx_hash, params.address, params.limit, params.offset, params.order_desc);
         defer self.alloc.free(cache_key);
 
-        if (self.cache.get(cache_key, current_sync_block)) |cached| {
-            try self.sendJson(request, cached, .ok);
-            return;
+        if (use_cache) {
+            if (self.cache.get(cache_key, current_sync_block)) |cached| {
+                try self.sendJson(request, cached, .ok);
+                return;
+            }
         }
 
         const result = self.database.queryEventLogs(
@@ -844,9 +1004,11 @@ pub const Server = struct {
         };
         defer self.alloc.free(result);
 
-        self.cache.put(cache_key, result, current_sync_block) catch |e| {
-            log.debug("缓存写入失败: {any}", .{e});
-        };
+        if (use_cache) {
+            self.cache.put(cache_key, result, current_sync_block) catch |e| {
+                log.debug("缓存写入失败: {any}", .{e});
+            };
+        }
 
         try self.sendJson(request, result, .ok);
     }
@@ -856,22 +1018,60 @@ pub const Server = struct {
         defer buf.deinit();
 
         try buf.writer.writeAll("[");
-        for (self.indexers, 0..) |idx, i| {
-            if (i > 0) try buf.writer.writeByte(',');
-            try buf.writer.writeAll("{\"name\":\"");
-            try utils.jsonEscapeString(&buf.writer, idx.contract.name);
-            try buf.writer.writeAll("\",\"address\":\"");
-            try utils.jsonEscapeString(&buf.writer, idx.contract.address);
-            try buf.writer.writeAll("\",\"abi_path\":\"");
-            try utils.jsonEscapeString(&buf.writer, idx.contract.abi_path);
-            try buf.writer.print("\",\"from_block\":{d},\"events\":[", .{idx.contract.from_block});
-            for (idx.contract.events, 0..) |evt, j| {
-                if (j > 0) try buf.writer.writeByte(',');
-                try buf.writer.writeByte('"');
-                try utils.jsonEscapeString(&buf.writer, evt);
-                try buf.writer.writeByte('"');
+        if (self.indexers.len > 0) {
+            for (self.indexers, 0..) |idx, i| {
+                if (i > 0) try buf.writer.writeByte(',');
+                try buf.writer.writeAll("{\"name\":\"");
+                try utils.jsonEscapeString(&buf.writer, idx.contract.name);
+                try buf.writer.writeAll("\",\"address\":\"");
+                try utils.jsonEscapeString(&buf.writer, idx.contract.address);
+                try buf.writer.writeAll("\",\"abi_path\":\"");
+                try utils.jsonEscapeString(&buf.writer, idx.contract.abi_path);
+                try buf.writer.print("\",\"from_block\":{d},\"events\":[", .{idx.contract.from_block});
+                for (idx.contract.events, 0..) |evt, j| {
+                    if (j > 0) try buf.writer.writeByte(',');
+                    try buf.writer.writeByte('"');
+                    try utils.jsonEscapeString(&buf.writer, evt);
+                    try buf.writer.writeByte('"');
+                }
+                try buf.writer.writeAll("]}");
             }
-            try buf.writer.writeAll("]}");
+        } else {
+            var emitted: usize = 0;
+            for (self.configured_contracts) |cc| {
+                if (emitted > 0) try buf.writer.writeByte(',');
+                emitted += 1;
+                try buf.writer.writeAll("{\"name\":\"");
+                try utils.jsonEscapeString(&buf.writer, cc.name);
+                try buf.writer.writeAll("\",\"address\":\"");
+                try utils.jsonEscapeString(&buf.writer, cc.address);
+                try buf.writer.writeAll("\",\"abi_path\":\"");
+                try utils.jsonEscapeString(&buf.writer, cc.abi_path);
+                try buf.writer.print("\",\"from_block\":{d},\"events\":[", .{cc.from_block});
+                for (cc.events, 0..) |evt, j| {
+                    if (j > 0) try buf.writer.writeByte(',');
+                    try buf.writer.writeByte('"');
+                    try utils.jsonEscapeString(&buf.writer, evt);
+                    try buf.writer.writeByte('"');
+                }
+                try buf.writer.writeAll("]}");
+            }
+            for (self.configured_templates) |tc| {
+                if (emitted > 0) try buf.writer.writeByte(',');
+                emitted += 1;
+                try buf.writer.writeAll("{\"name\":\"");
+                try utils.jsonEscapeString(&buf.writer, tc.name);
+                try buf.writer.writeAll("\",\"address\":\"\",\"abi_path\":\"");
+                try utils.jsonEscapeString(&buf.writer, tc.abi_path);
+                try buf.writer.print("\",\"from_block\":{d},\"events\":[", .{tc.from_block});
+                for (tc.events, 0..) |evt, j| {
+                    if (j > 0) try buf.writer.writeByte(',');
+                    try buf.writer.writeByte('"');
+                    try utils.jsonEscapeString(&buf.writer, evt);
+                    try buf.writer.writeByte('"');
+                }
+                try buf.writer.writeAll("]}");
+            }
         }
         try buf.writer.writeAll("]");
 
@@ -939,6 +1139,7 @@ pub const Server = struct {
 
         try buf.writer.writeAll("{\"endpoints\":[");
         try buf.writer.writeAll("{\"path\":\"/health\",\"method\":\"GET\",\"description\":\"服务健康检查\"},");
+        try buf.writer.writeAll("{\"path\":\"/ready\",\"method\":\"GET\",\"description\":\"就绪探针（所有索引器追上链尖返回 200，否则 503）\"},");
         try buf.writer.writeAll("{\"path\":\"/sync_state\",\"method\":\"GET\",\"description\":\"获取所有合约同步状态\"},");
         try buf.writer.writeAll("{\"path\":\"/contracts\",\"method\":\"GET\",\"description\":\"列出所有监听合约\"},");
         try buf.writer.writeAll("{\"path\":\"/schema\",\"method\":\"GET\",\"description\":\"API 自动生成文档\"},");
@@ -957,14 +1158,38 @@ pub const Server = struct {
         try buf.writer.writeAll("{\"name\":\"order\",\"type\":\"string\",\"optional\":true,\"default\":\"desc\",\"enum\":[\"asc\",\"desc\"],\"description\":\"排序方向\"}]},");
         try buf.writer.writeAll("{\"path\":\"/replay\",\"method\":\"POST\",\"description\":\"重放指定区块范围\"}");
         try buf.writer.writeAll("],\"contracts\":[");
-        for (self.indexers, 0..) |idx, i| {
-            if (i > 0) try buf.writer.writeByte(',');
-            try buf.writer.print("{{\"name\":\"{s}\",\"address\":\"{s}\",\"events\":[", .{ idx.contract.name, idx.contract.address });
-            for (idx.contract.events, 0..) |evt, j| {
-                if (j > 0) try buf.writer.writeByte(',');
-                try buf.writer.print("\"{s}\"", .{evt});
+        if (self.indexers.len > 0) {
+            for (self.indexers, 0..) |idx, i| {
+                if (i > 0) try buf.writer.writeByte(',');
+                try buf.writer.print("{{\"name\":\"{s}\",\"address\":\"{s}\",\"events\":[", .{ idx.contract.name, idx.contract.address });
+                for (idx.contract.events, 0..) |evt, j| {
+                    if (j > 0) try buf.writer.writeByte(',');
+                    try buf.writer.print("\"{s}\"", .{evt});
+                }
+                try buf.writer.writeAll("]}");
             }
-            try buf.writer.writeAll("]}");
+        } else {
+            var emitted: usize = 0;
+            for (self.configured_contracts) |cc| {
+                if (emitted > 0) try buf.writer.writeByte(',');
+                emitted += 1;
+                try buf.writer.print("{{\"name\":\"{s}\",\"address\":\"{s}\",\"events\":[", .{ cc.name, cc.address });
+                for (cc.events, 0..) |evt, j| {
+                    if (j > 0) try buf.writer.writeByte(',');
+                    try buf.writer.print("\"{s}\"", .{evt});
+                }
+                try buf.writer.writeAll("]}");
+            }
+            for (self.configured_templates) |tc| {
+                if (emitted > 0) try buf.writer.writeByte(',');
+                emitted += 1;
+                try buf.writer.print("{{\"name\":\"{s}\",\"address\":\"\",\"events\":[", .{tc.name});
+                for (tc.events, 0..) |evt, j| {
+                    if (j > 0) try buf.writer.writeByte(',');
+                    try buf.writer.print("\"{s}\"", .{evt});
+                }
+                try buf.writer.writeAll("]}");
+            }
         }
         try buf.writer.writeAll("]}");
 
@@ -1103,9 +1328,11 @@ pub const Server = struct {
                 .error_state => "error",
                 .replaying => "replaying",
             };
+            try buf.writer.writeAll("{\"name\":\"");
+            try utils.jsonEscapeString(&buf.writer, idx.contract.name);
             try buf.writer.print(
-                "{{\"name\":\"{s}\",\"current_block\":{d},\"status\":\"{s}\",\"lag_blocks\":",
-                .{ idx.contract.name, idx.getCurrentBlock(), status_str },
+                "\",\"current_block\":{d},\"status\":\"{s}\",\"lag_blocks\":",
+                .{ idx.getCurrentBlock(), status_str },
             );
             if (lag(idx)) |lag_blocks| {
                 try buf.writer.print("{d}}}", .{lag_blocks});
@@ -1121,6 +1348,50 @@ pub const Server = struct {
         var list = buf.toArrayList();
         defer list.deinit(self.alloc);
         try self.sendJson(request, list.items, .ok);
+    }
+
+    fn handleReady(self: *Server, request: *std.http.Server.Request) !void {
+        if (self.indexers.len == 0) {
+            try self.sendJson(request, "{\"ready\":true,\"mode\":\"serve\",\"indexers\":[]}", .ok);
+            return;
+        }
+
+        var items_buf: std.Io.Writer.Allocating = .init(self.alloc);
+        defer items_buf.deinit();
+
+        var all_ready = true;
+        for (self.indexers, 0..) |idx, i| {
+            if (i > 0) try items_buf.writer.writeByte(',');
+            const status = idx.getStatus();
+            const status_str = switch (status) {
+                .running => "running",
+                .stopped => "stopped",
+                .error_state => "error",
+                .replaying => "replaying",
+            };
+            const cur = idx.getCurrentBlock();
+            const tip = idx.last_tip.load(.monotonic);
+            const finished_end_block = if (idx.contract.end_block) |end_b| cur > end_b else false;
+            const idx_lag = if (finished_end_block) 0 else computeLag(cur, tip);
+            const idx_ready = isIndexerReady(status, cur, tip, idx.contract.from_block, idx.contract.end_block);
+            if (!idx_ready) all_ready = false;
+
+            try items_buf.writer.writeAll("{\"name\":\"");
+            try utils.jsonEscapeString(&items_buf.writer, idx.contract.name);
+            try items_buf.writer.print(
+                "\",\"status\":\"{s}\",\"current_block\":{d},\"tip\":{d},\"lag\":{d},\"ready\":{}}}",
+                .{ status_str, cur, tip, idx_lag, idx_ready },
+            );
+        }
+
+        var buf: std.Io.Writer.Allocating = .init(self.alloc);
+        defer buf.deinit();
+        try buf.writer.print("{{\"ready\":{},\"indexers\":[{s}]}}", .{ all_ready, items_buf.written() });
+
+        var list = buf.toArrayList();
+        defer list.deinit(self.alloc);
+        const http_status: std.http.Status = if (all_ready) .ok else .service_unavailable;
+        try self.sendJson(request, list.items, http_status);
     }
 
     /// 模板变量 (返回值由调用方负责 deinit)
@@ -1179,7 +1450,11 @@ pub const Server = struct {
             try buf.writer.writeAll("[");
             for (self.dashboards, 0..) |d, i| {
                 if (i > 0) try buf.writer.writeByte(',');
-                try buf.writer.print("{{\"name\":\"{s}\",\"title\":\"{s}\",\"widgets\":{d}}}", .{ d.name, d.title, d.widgets.len });
+                try buf.writer.writeAll("{\"name\":\"");
+                try utils.jsonEscapeString(&buf.writer, d.name);
+                try buf.writer.writeAll("\",\"title\":\"");
+                try utils.jsonEscapeString(&buf.writer, d.title);
+                try buf.writer.print("\",\"widgets\":{d}}}", .{d.widgets.len});
             }
             try buf.writer.writeAll("]");
             var list = buf.toArrayList();
@@ -1194,9 +1469,14 @@ pub const Server = struct {
 
     fn handlePage(self: *Server, request: *std.http.Server.Request) !void {
         const prefix = "/pages/";
-        const page_name = request.head.target[prefix.len..];
+        const raw_name = request.head.target[prefix.len..];
+        const page_name = if (std.mem.indexOfScalar(u8, raw_name, '?')) |q| raw_name[0..q] else raw_name;
         if (page_name.len == 0) {
             try self.sendJson(request, "{\"error\":\"usage: /pages/:name\"}", .bad_request);
+            return;
+        }
+        if (!isSafePageName(page_name)) {
+            try self.sendJson(request, "{\"error\":\"invalid page name\"}", .bad_request);
             return;
         }
         var path_buf: [512]u8 = undefined;
@@ -1225,7 +1505,7 @@ pub const Server = struct {
             .status = .ok,
             .extra_headers = &.{
                 .{ .name = "Content-Type", .value = "text/html; charset=utf-8" },
-                .{ .name = "Access-Control-Allow-Origin", .value = "*" },
+                .{ .name = "Access-Control-Allow-Origin", .value = self.corsOrigin(request) },
             },
         });
     }
@@ -1298,6 +1578,21 @@ pub const Server = struct {
     }
 
     fn handleStream(self: *Server, request: *std.http.Server.Request) !void {
+        // SSE 长连接单独限流，防止占满全部 HTTP 并发槽位导致 REST API 拒绝服务
+        var cur = self.active_sse_connections.load(.monotonic);
+        while (true) {
+            if (cur >= MAX_SSE_CONNECTIONS) {
+                try self.sendJson(request, "{\"error\":\"Too many SSE subscribers\"}", .service_unavailable);
+                return;
+            }
+            if (self.active_sse_connections.cmpxchgWeak(cur, cur + 1, .acq_rel, .monotonic)) |actual| {
+                cur = actual;
+            } else {
+                break;
+            }
+        }
+        defer _ = self.active_sse_connections.fetchSub(1, .monotonic);
+
         const origin = self.corsOrigin(request);
 
         var stream_buf: [4096]u8 = undefined;
@@ -1331,7 +1626,9 @@ pub const Server = struct {
 
             var out: std.Io.Writer.Allocating = .init(self.alloc);
             defer out.deinit();
-            out.writer.print("event: {s}\ndata: ", .{ev.event_name}) catch continue;
+            out.writer.writeAll("event: ") catch continue;
+            writeSanitizedSseEventName(&out.writer, ev.event_name) catch continue;
+            out.writer.writeAll("\ndata: ") catch continue;
             writeSsePayload(&out.writer, &ev) catch continue;
             out.writer.writeAll("\n\n") catch continue;
 
@@ -1453,15 +1750,8 @@ pub const Server = struct {
             i += 1;
         }
 
-        // 缓存键
-        var cache_key_buf = std.ArrayList(u8).empty;
-        defer cache_key_buf.deinit(self.alloc);
-        try cache_key_buf.print(self.alloc, "q:{s}:", .{query_name});
-        for (param_values.items) |v| {
-            try cache_key_buf.print(self.alloc, "{s}:", .{v});
-        }
-
-        const cache_key = try cache_key_buf.toOwnedSlice(self.alloc);
+        // 缓存键（长度前缀编码，防止参数值含 `:` 导致跨参数缓存碰撞）
+        const cache_key = try buildQueryCacheKey(self.alloc, query_name, param_names.items, param_values.items);
         defer self.alloc.free(cache_key);
 
         // 缓存检查
@@ -2005,4 +2295,334 @@ test "health 与 metrics 暴露索引器就绪状态和同步滞后" {
     try std.testing.expect(std.mem.indexOf(u8, metrics_body, "zponder_dead_letters 1\n") != null);
     // 不允许再出现 name= 标签的重复序列
     try std.testing.expect(std.mem.indexOf(u8, metrics_body, "{name=") == null);
+}
+
+fn httpRawResponseForTest(alloc: std.mem.Allocator, io: std.Io, srv: *Server, target: []const u8) ![]u8 {
+    const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+
+    srv.running.store(true, .monotonic);
+    const worker = try std.Thread.spawn(.{}, struct {
+        fn run(listen: *std.Io.net.Server, http: *Server) void {
+            const stream = listen.accept(http.io) catch return;
+            http.handleConnection(stream);
+        }
+    }.run, .{ &listener, srv });
+    var worker_live = true;
+    defer if (worker_live) worker.join();
+
+    const client_addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(listener.socket.address.getPort()) };
+    const client = try client_addr.connect(io, .{ .mode = .stream });
+    var client_live = true;
+    defer if (client_live) client.close(io);
+
+    var request_buf: [1024]u8 = undefined;
+    const request = try std.fmt.bufPrint(&request_buf, "GET {s} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", .{target});
+    var write_buf: [1024]u8 = undefined;
+    var writer = client.writer(io, &write_buf);
+    try writer.interface.writeAll(request);
+    try writer.interface.flush();
+
+    var response: std.ArrayList(u8) = .empty;
+    defer response.deinit(alloc);
+    var read_buf: [4096]u8 = undefined;
+    while (true) {
+        const n = std.c.recv(client.socket.handle, read_buf[0..].ptr, read_buf.len, 0);
+        if (n == 0) break;
+        if (n < 0) {
+            if (std.c.errno(n) == .INTR) continue;
+            return error.HttpReadFailed;
+        }
+        try response.appendSlice(alloc, read_buf[0..@intCast(n)]);
+    }
+
+    client.close(io);
+    client_live = false;
+    worker.join();
+    worker_live = false;
+
+    return response.toOwnedSlice(alloc);
+}
+
+test "computeLag 与 isIndexerReady 边界覆盖" {
+    // computeLag：current_block 是下一个待同步块
+    try std.testing.expectEqual(@as(u64, 0), computeLag(101, 100));
+    try std.testing.expectEqual(@as(u64, 0), computeLag(105, 100));
+    try std.testing.expectEqual(@as(u64, 1), computeLag(100, 100));
+    try std.testing.expectEqual(@as(u64, 2), computeLag(99, 100));
+    try std.testing.expectEqual(@as(u64, 3), computeLag(98, 100));
+    try std.testing.expectEqual(@as(u64, 500), computeLag(501, 1000));
+
+    // 初始状态：last_tip == 0 且尚未推进
+    try std.testing.expect(!isIndexerReady(.running, 0, 0, 0, null));
+    try std.testing.expect(!isIndexerReady(.running, 100, 0, 100, null));
+    try std.testing.expect(!isIndexerReady(.running, 50, 0, 100, null));
+
+    // 历史回填：lag = 500 -> false
+    try std.testing.expect(!isIndexerReady(.running, 501, 1000, 0, null));
+
+    // 容忍滞后范围内（ready_max_lag == 2）
+    try std.testing.expect(isIndexerReady(.running, 101, 100, 0, null)); // lag = 0
+    try std.testing.expect(isIndexerReady(.running, 100, 100, 0, null)); // lag = 1
+    try std.testing.expect(isIndexerReady(.running, 99, 100, 0, null)); // lag = 2
+    try std.testing.expect(!isIndexerReady(.running, 98, 100, 0, null)); // lag = 3
+
+    // 非 running 状态一律未就绪
+    try std.testing.expect(!isIndexerReady(.replaying, 101, 100, 0, null));
+    try std.testing.expect(!isIndexerReady(.error_state, 101, 100, 0, null));
+    try std.testing.expect(!isIndexerReady(.stopped, 101, 100, 0, null));
+
+    // 配置了 end_block：扫完闭区间后即使 stopped 也算就绪；未扫完或 error/replaying 仍未就绪
+    try std.testing.expect(isIndexerReady(.stopped, 201, 1000, 100, 200));
+    try std.testing.expect(!isIndexerReady(.stopped, 200, 1000, 100, 200));
+    try std.testing.expect(!isIndexerReady(.replaying, 201, 1000, 100, 200));
+    try std.testing.expect(!isIndexerReady(.error_state, 201, 1000, 100, 200));
+}
+
+test "ready 探针路径在配置 api_token 时免 Bearer 鉴权" {
+    const no_auth = "GET /ready HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    try std.testing.expect(routeAllowedForHttp("secret", "/ready", no_auth));
+    try std.testing.expect(routeAllowedForHttp("secret", "/api/v1/ready", no_auth));
+    try std.testing.expect(routeAllowedForHttp("secret", "/health", no_auth));
+    try std.testing.expect(!routeAllowedForHttp("secret", "/readyz", no_auth));
+    try std.testing.expect(!routeAllowedForHttp("secret", "/sync_state", no_auth));
+}
+
+test "GET /ready 与 /api/v1/ready 状态码、serve 模式与鉴权豁免" {
+    const alloc = std.testing.allocator;
+    var backend = std.Io.Threaded.init(alloc, .{});
+    defer backend.deinit();
+    const io = backend.io();
+
+    const db_cfg = db.DatabaseConfig{ .db_type = "sqlite", .db_name = ":memory:", .wal_mode = true, .busy_timeout_ms = 5000, .max_connections = 10 };
+    var database = try db.Client.init(alloc, &db_cfg);
+    defer database.deinit();
+    try database.migrate();
+
+    var query_cache = cache.Cache.init(alloc, 16, 1024);
+    defer query_cache.deinit();
+    var bus = eb.EventBus.init(alloc);
+    defer bus.deinit();
+
+    var http_cfg = config.HttpConfig{
+        .host = "127.0.0.1",
+        .port = 0,
+        .read_timeout_ms = 0,
+        .write_timeout_ms = 0,
+        .max_body_size = 1024,
+        .cors_origins = &.{},
+        .rate_limit_rps = null,
+        .rate_limit_burst = null,
+        .api_token = "probe-secret",
+    };
+
+    // 1. 只读 serve 模式（0 个索引器）：免鉴权且返回 200
+    var serve_srv = Server.init(alloc, io, &http_cfg, &database, &query_cache, &.{}, &.{}, &.{}, &bus, null);
+    defer serve_srv.deinit();
+
+    const serve_resp = try httpRawResponseForTest(alloc, io, &serve_srv, "/ready");
+    defer alloc.free(serve_resp);
+    try std.testing.expect(std.mem.startsWith(u8, serve_resp, "HTTP/1.1 200 OK\r\n"));
+    const serve_body_pos = std.mem.indexOf(u8, serve_resp, "\r\n\r\n").?;
+    try std.testing.expectEqualStrings(
+        "{\"ready\":true,\"mode\":\"serve\",\"indexers\":[]}",
+        serve_resp[serve_body_pos + 4 ..],
+    );
+
+    const v1_resp = try httpRawResponseForTest(alloc, io, &serve_srv, "/api/v1/ready");
+    defer alloc.free(v1_resp);
+    try std.testing.expect(std.mem.startsWith(u8, v1_resp, "HTTP/1.1 200 OK\r\n"));
+
+    // 同配置下非探针端点仍需鉴权
+    const unauth_resp = try httpRawResponseForTest(alloc, io, &serve_srv, "/sync_state");
+    defer alloc.free(unauth_resp);
+    try std.testing.expect(std.mem.startsWith(u8, unauth_resp, "HTTP/1.1 401 Unauthorized\r\n"));
+
+    // 2. 多索引器模式：全部就绪 200，任一滞后或停止 503
+    const rpc_cfg = config.RpcConfig{
+        .url = "http://127.0.0.1:1",
+        .retry_count = 0,
+        .retry_delay_ms = 0,
+        .request_timeout_ms = 0,
+        .max_concurrent = 1,
+    };
+    var rpc = @import("eth_rpc.zig").Client.init(alloc, io, &rpc_cfg);
+    defer rpc.deinit();
+
+    const alpha_cfg = config.ContractConfig{
+        .name = "alpha",
+        .address = "0xa",
+        .abi_path = "",
+        .events = &.{},
+        .from_block = 0,
+        .start_block = null,
+        .poll_interval_ms = null,
+        .max_reorg_depth = null,
+        .block_batch_size = null,
+        .filters = &.{},
+    };
+    const beta_cfg = config.ContractConfig{
+        .name = "beta\"q",
+        .address = "0xb",
+        .abi_path = "",
+        .events = &.{},
+        .from_block = 0,
+        .start_block = null,
+        .poll_interval_ms = null,
+        .max_reorg_depth = null,
+        .block_batch_size = null,
+        .filters = &.{},
+    };
+    var indexers: [2]indexer.Indexer = undefined;
+    for (&indexers, [_]*const config.ContractConfig{ &alpha_cfg, &beta_cfg }) |*idx, contract_cfg| {
+        idx.contract = contract_cfg;
+        idx.rpc = &rpc;
+        idx.state = std.atomic.Value(indexer.IndexerState).init(.running);
+    }
+    indexers[0].current_block = std.atomic.Value(u64).init(101);
+    indexers[0].last_tip = std.atomic.Value(u64).init(100);
+    indexers[1].current_block = std.atomic.Value(u64).init(99);
+    indexers[1].last_tip = std.atomic.Value(u64).init(100);
+    var indexer_ptrs = [_]*indexer.Indexer{ &indexers[0], &indexers[1] };
+
+    var srv = Server.init(alloc, io, &http_cfg, &database, &query_cache, &indexer_ptrs, &.{}, &.{}, &bus, null);
+    defer srv.deinit();
+
+    const ok_resp = try httpRawResponseForTest(alloc, io, &srv, "/ready");
+    defer alloc.free(ok_resp);
+    try std.testing.expect(std.mem.startsWith(u8, ok_resp, "HTTP/1.1 200 OK\r\n"));
+    const ok_body_pos = std.mem.indexOf(u8, ok_resp, "\r\n\r\n").?;
+    try std.testing.expectEqualStrings(
+        "{\"ready\":true,\"indexers\":[{\"name\":\"alpha\",\"status\":\"running\",\"current_block\":101,\"tip\":100,\"lag\":0,\"ready\":true},{\"name\":\"beta\\\"q\",\"status\":\"running\",\"current_block\":99,\"tip\":100,\"lag\":2,\"ready\":true}]}",
+        ok_resp[ok_body_pos + 4 ..],
+    );
+
+    // 任一索引器滞后超过 ready_max_lag -> 503
+    indexers[1].current_block.store(95, .monotonic);
+    const lag_resp = try httpRawResponseForTest(alloc, io, &srv, "/api/v1/ready");
+    defer alloc.free(lag_resp);
+    try std.testing.expect(std.mem.startsWith(u8, lag_resp, "HTTP/1.1 503 Service Unavailable\r\n"));
+    const lag_body_pos = std.mem.indexOf(u8, lag_resp, "\r\n\r\n").?;
+    try std.testing.expectEqualStrings(
+        "{\"ready\":false,\"indexers\":[{\"name\":\"alpha\",\"status\":\"running\",\"current_block\":101,\"tip\":100,\"lag\":0,\"ready\":true},{\"name\":\"beta\\\"q\",\"status\":\"running\",\"current_block\":95,\"tip\":100,\"lag\":6,\"ready\":false}]}",
+        lag_resp[lag_body_pos + 4 ..],
+    );
+}
+
+test "serve 模式通过 setConfiguredSchemas 支持 /contracts 与 /events 查询" {
+    const alloc = std.testing.allocator;
+    var backend = std.Io.Threaded.init(alloc, .{});
+    defer backend.deinit();
+    const io = backend.io();
+
+    const db_cfg = db.DatabaseConfig{ .db_type = "sqlite", .db_name = ":memory:", .wal_mode = true, .busy_timeout_ms = 5000, .max_connections = 4 };
+    var database = try db.Client.init(alloc, &db_cfg);
+    defer database.deinit();
+    try database.migrate();
+
+    const abi_json =
+        \\[{"type":"event","name":"Transfer","inputs":[{"name":"from","type":"address","indexed":true},{"name":"to","type":"address","indexed":true},{"name":"value","type":"uint256","indexed":false}]}]
+    ;
+    var abi_contract = try abi.parseAbiJson(alloc, abi_json);
+    defer abi_contract.deinit(alloc);
+    try database.autoMigrateContract("usdc", &abi_contract, &.{"Transfer"}, "0x1111");
+    _ = try database.insertEventLog("usdc", "Transfer", &.{
+        .{ .name = "from", .value = "0xaaa" },
+        .{ .name = "to", .value = "0xbbb" },
+        .{ .name = "value", .value = "100" },
+    }, 10, "0xtx1", 0, "0x1111");
+
+    var query_cache = cache.Cache.init(alloc, 16, 1024);
+    defer query_cache.deinit();
+    var bus = eb.EventBus.init(alloc);
+    defer bus.deinit();
+
+    var http_cfg = config.HttpConfig{
+        .host = "127.0.0.1",
+        .port = 0,
+        .read_timeout_ms = 0,
+        .write_timeout_ms = 0,
+        .max_body_size = 1024,
+        .cors_origins = &.{},
+        .rate_limit_rps = null,
+        .rate_limit_burst = null,
+        .api_token = "",
+    };
+    const contracts = [_]config.ContractConfig{.{
+        .name = "usdc",
+        .address = "0x1111",
+        .abi_path = "",
+        .events = &.{"Transfer"},
+        .from_block = 1,
+        .start_block = null,
+        .poll_interval_ms = null,
+        .max_reorg_depth = null,
+        .block_batch_size = null,
+        .filters = &.{},
+    }};
+
+    var srv = Server.init(alloc, io, &http_cfg, &database, &query_cache, &.{}, &.{}, &.{}, &bus, null);
+    srv.setConfiguredSchemas(&contracts, &.{});
+    defer srv.deinit();
+
+    const c_resp = try httpRawResponseForTest(alloc, io, &srv, "/contracts");
+    defer alloc.free(c_resp);
+    try std.testing.expect(std.mem.startsWith(u8, c_resp, "HTTP/1.1 200 OK\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, c_resp, "\"name\":\"usdc\"") != null);
+
+    const e_resp = try httpRawResponseForTest(alloc, io, &srv, "/events/usdc/Transfer?limit=5");
+    defer alloc.free(e_resp);
+    try std.testing.expect(std.mem.startsWith(u8, e_resp, "HTTP/1.1 200 OK\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, e_resp, "0xtx1") != null);
+}
+
+test "安全回归: /pages 拒绝路径穿越、SSE 载荷转义防帧分裂、query 缓存键无碰撞" {
+    const alloc = std.testing.allocator;
+
+    // 1. 页面名路径穿越拦截
+    try std.testing.expect(isSafePageName("dashboard"));
+    try std.testing.expect(isSafePageName("kline_v2-beta"));
+    try std.testing.expect(!isSafePageName(""));
+    try std.testing.expect(!isSafePageName("../config"));
+    try std.testing.expect(!isSafePageName("a/b"));
+    try std.testing.expect(!isSafePageName("a\\b"));
+    try std.testing.expect(!isSafePageName(".."));
+
+    // 2. SSE 载荷转义：含引号和双换行的链上字符串不能破坏 JSON 或分裂 SSE 帧
+    var fields = [_]db.DecodedField{
+        .{ .name = "msg", .value = "hi\",\"fake\":1\n\nevent: pwn\ndata: {}" },
+    };
+    const ev = eb.Event{
+        .contract_name = "Token",
+        .contract_address = "0x0000000000000000000000000000000000000001",
+        .event_name = "Note\r\nevent: spoof",
+        .block_number = 10,
+        .block_timestamp = 1700000000,
+        .tx_hash = "0xabc",
+        .log_index = 0,
+        .fields = &fields,
+    };
+    var sse_buf: std.Io.Writer.Allocating = .init(alloc);
+    defer sse_buf.deinit();
+    try writeSanitizedSseEventName(&sse_buf.writer, ev.event_name);
+    try std.testing.expect(std.mem.indexOfScalar(u8, sse_buf.written(), '\n') == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, sse_buf.written(), '\r') == null);
+
+    var payload_buf: std.Io.Writer.Allocating = .init(alloc);
+    defer payload_buf.deinit();
+    try writeSsePayload(&payload_buf.writer, &ev);
+    try std.testing.expect(std.mem.indexOfScalar(u8, payload_buf.written(), '\n') == null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, payload_buf.written(), .{});
+    defer parsed.deinit();
+    const f_obj = parsed.value.object.get("fields").?.object;
+    try std.testing.expect(f_obj.get("fake") == null);
+    try std.testing.expectEqualStrings(fields[0].value, f_obj.get("msg").?.string);
+
+    // 3. 自定义查询缓存键抗冒号碰撞
+    const k1 = try buildQueryCacheKey(alloc, "q", &.{ "a", "b" }, &.{ "x:y", "z" });
+    defer alloc.free(k1);
+    const k2 = try buildQueryCacheKey(alloc, "q", &.{ "a", "b" }, &.{ "x", "y:z" });
+    defer alloc.free(k2);
+    try std.testing.expect(!std.mem.eql(u8, k1, k2));
 }

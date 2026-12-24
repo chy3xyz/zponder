@@ -6,7 +6,7 @@
 
 ## Project Overview
 
-**zponder** is a production-grade EVM event indexer written in Zig 0.17.0, inspired by [Ponder](https://ponder.sh). It indexes smart contract events from EVM-compatible chains and stores them in SQLite, RocksDB, or PostgreSQL. Includes a built-in REST API, GraphQL API, QuickJS JavaScript Handler Engine, Async Webhook Worker Queue, SSE Stream, optional WSS `eth_subscribe` live indexing, dashboard UI, factory contract support, and eth_call for reading on-chain state.
+**zponder** is a production-grade EVM event indexer written in Zig 0.17.1, inspired by [Ponder](https://ponder.sh). It indexes smart contract events from EVM-compatible chains and stores them in SQLite, RocksDB, or PostgreSQL. Includes a built-in REST API, GraphQL API, QuickJS JavaScript Handler Engine, Async Webhook Worker Queue, SSE Stream, optional WSS `eth_subscribe` live indexing, dashboard UI, factory contract support, and eth_call for reading on-chain state.
 
 ---
 
@@ -17,13 +17,14 @@
 | `build.zig` + `build.zig.zon` | Complete (embeds QuickJS-ng v0.17.0 + zgraphql v0.8.0, vendored) |
 | `src/` source files     | 22+ Zig files |
 | `config.toml`           | Complete (`ws_url` / `ws_urls` optional) |
-| Unit tests              | 300+ passing |
-| QuickJS Script Engine   | Production (Ponder-style `ponder.on` JS API) |
+| Unit tests              | 450+ passing |
+| QuickJS Script Engine   | Production (Ponder-style `ponder.on`, `ponder.db`, `ponder.rpc.call`) |
 | 业务投影 (ponder.db)     | Production (`exec`/`query` 参数化写库 + `proj_` 表重组级联回滚) |
+| 定时块触发器 (`[[blocks]]`) | Production (`ponder.on("<name>:block", ...)` + `end_block` 范围停机) |
 | Async Webhook Queue     | Production   |
 | SSE Stream API          | Production (`/stream`, `/api/v1/stream`) |
 | WSS Live Subscribe      | Production (HTTP catch-up → tip `eth_subscribe(logs)`) |
-| CLI Tools               | `start`, `check`, `dev`, `add-script`, `install`, `version` |
+| CLI Tools               | `start`, `serve`, `check`, `dev`, `add-script`, `install`, `version` |
 | REST & GraphQL API      | Production   |
 | Factory contracts       | Implemented  |
 | 模板索引器 (templates)   | Production (`[[templates]]` + 工厂发现 clone；一套 `event_{模板}_{事件}` 表承载全部地址) |
@@ -35,7 +36,7 @@
 
 | Layer              | Technology                                    |
 |--------------------|-----------------------------------------------|
-| Language           | Zig 0.17.0                                    |
+| Language           | Zig 0.17.1                                    |
 | Script Engine      | Native Embedded QuickJS-ng C Runtime (v0.17.0) |
 | Storage            | SQLite (with `read_db` pool) / RocksDB / PostgreSQL（后两者是可选构建特性，见 Build & Run） |
 | HTTP Server        | `std.http.Server` + `std.Io`                 |
@@ -139,18 +140,19 @@
 ```
 zponder/
 ├── src/
-│   ├── main.zig          # Entry point: CLI routing (start/check/dev/add-script/install)
-│   ├── js_engine.zig     # QuickJS JavaScript runtime wrapper & loadDirectory
+│   ├── main.zig          # Entry point: CLI routing (start/serve/check/dev/add-script/install), exit code 75
+│   ├── js_engine.zig     # QuickJS JavaScript runtime wrapper (ponder.on/db/rpc) & loadDirectory
+│   ├── block_interval.zig # [[blocks]] periodic block-interval trigger runner
 │   ├── script_engine.zig # Dynamic JSON rule engine & script directory scanner
 │   ├── webhook.zig       # Thread-safe Webhook queue & async worker pool
 │   ├── config.zig        # TOML config parser + validation (all sections)
 │   ├── log.zig           # Structured logging (JSON/text, file+stderr, thread-safe)
-│   ├── eth_rpc.zig       # JSON-RPC: getLogs, getBlockData, ethCall, failover rotation
+│   ├── eth_rpc.zig       # JSON-RPC: getLogs, getBlockData/Batch, ethCall, failover rotation
 │   ├── ws_rpc.zig        # WebSocket: eth_subscribe(logs), ping/pong, reconnect
 │   ├── db.zig            # Database: SQLite (with read_db isolation) + RocksDB + PostgreSQL
-│   ├── indexer.zig       # Per-contract sync loop, WSS live mode, reorg, event_callback
+│   ├── indexer.zig       # Per-contract sync loop, batch SQL tx, end_block, stale-tip guard, reorg
 │   ├── factory.zig       # Factory contract manager: child discovery + lifecycle
-│   ├── http_server.zig   # REST API: routing, CORS, SSE stream (/stream), metrics
+│   ├── http_server.zig   # REST API: routing, /ready probe, CORS, SSE stream (/stream), metrics
 │   ├── graphql.zig       # GraphQL API: zgraphql schema, resolvers, rate limiting
 │   ├── abi.zig           # ABI parsing, log decoding, eth_call encode/decode
 │   ├── cache.zig         # Thread-safe LRU cache

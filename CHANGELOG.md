@@ -5,6 +5,55 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-24
+
+### Added
+- **定时块触发器 `[[blocks]]`**：`ponder.on("<name>:block", ...)` 按 `interval` 周期触发
+  handler（`src/block_interval.zig`），支持 `end_block` 范围停机；单次 dispatch 失败最多
+  退避重试 3 次，避免 RPC 抖动直接跳块。
+- **`ponder.rpc.call`**：handler 内直接 `eth_call` 读取链上状态，历史区块结果写入
+  `call_cache`（按链名 + 小写地址 + calldata + 返回类型 + 区块号隔离），命中零 RPC。
+- **`end_block`**：索引器扫完闭区间后落库 `sync_state.status = "stopped"` 并正常退出。
+- **`GET /ready` 就绪探针**：索引器处于 `running`、已追平链尖且滞后 ≤ 2 块时返回 200，
+  否则 503；`/ready`、`/api/v1/ready`、`/health` 免 Bearer 鉴权，便于 K8s 探针。
+- **`zponder serve`**：只读 API 模式（不跑索引器，只提供 REST / GraphQL / SSE），
+  与 `/events/*` 的已配置 schema 兼容。
+- **退出码 `75`**（EX_TEMPFAIL）：熔断打开、`WouldBlock`、RPC 限流等临时性错误，便于
+  进程管理器区分"应重试"与"配置错误"。
+- **JSON-RPC 2.0 批量请求**：`getBlocksDataBatch` 一次取多个块的时间戳，不支持 batch 的
+  节点自动降级为逐个请求；2,000 块的时间戳预取从 2,005 次 HTTP 降到 25 次。
+- **PostgreSQL 批量事务写库**：索引器与 `log_cache` 重放按 256 条/批提交，50k 本地重放
+  从 ~11k 提升到约 52k events/s。
+- **ABI 地址统一小写归一化**，解码与 `event_*` 表 `contract_address` 保持一致。
+
+### Changed
+- **安全相关的行为变更（升级前请检查）**：
+  - `GET /pages/:name` 仅接受 `[A-Za-z0-9_-]` 的页面名，含 `.`、`/` 的请求返回 400。
+  - `/pages/*` 与 GraphQL 代理的 `Access-Control-Allow-Origin` 现遵循 `[http].cors_origins`
+    （此前硬编码 `*`）。
+  - `/stream` 与 `/api/v1/stream` 的 SSE 并发上限为 64，超出返回 503（不再占满 REST 的 256 连接）。
+  - QuickJS 堆上限 128 MB、调用栈上限 1 MB；超限的 handler 抛错而不是拖垮进程。
+  - `ponder.http` 的 `c.status` 仅接受 100–599；含 CR/LF 的响应头被丢弃。
+- 启动日志中的 RPC URL 脱敏为 `scheme://host[:port]/***`，不再打印 API Key。
+
+### Fixed
+- **GraphQL `contractCall` 缓存命中路径的 Use-After-Free / Double-Free**：缓存字符串被
+  zgraphql 接管却又被提前释放；现改为复制给 zgraphql，并用来源分配器释放。
+- **`{#include}` 路径穿越与内存泄漏**：模板 include 只允许 `pages/` 下的相对路径（禁止 `..`、
+  绝对路径、反斜杠），读取内容后正确释放。
+- **GraphQL 鉴权代理**：此前单线程同步处理，一个不发数据的连接即可永久阻塞 GraphQL；现改为
+  有界并发（128）+ 30 秒读写超时。转发目标必须是单个 `/` 开头的路径，阻断 `@host` 形式的
+  authority 注入（SSRF）。
+- **链上字符串未转义**：Webhook 载荷与 SSE `data:` 的字段统一 JSON 转义，`\n\n` 等字符无法
+  分裂 SSE 帧或注入伪造字段。SSE `event:` 名剥离控制字符。
+- **Webhook 载荷结尾多一个 `}`** 导致接收方 JSON 解析失败。
+- **`eth_call` 参数注入**：`to` 必须是 42 位十六进制地址，`data` 必须是偶数长度的 `0x` hex，
+  `ponder.rpc.call` 同步校验。
+- **自定义查询缓存键碰撞**：参数值含 `:` 时不同参数可能命中同一缓存；现改为长度前缀编码。
+- **REST JSON 拼接转义补全**：`/balance`、`/health`、`/dashboard` 对名称与地址做 JSON 转义。
+- **`add-script` 路径穿越**：脚本名仅允许字母、数字、`_`、`-`。
+- `ponder.rpc.call` 的 `call_cache` 键加入链名前缀，多链同地址同区块不再串缓存。
+
 ## [0.9.1] - 2026-11-06
 
 ### Added

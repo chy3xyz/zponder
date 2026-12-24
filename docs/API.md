@@ -6,7 +6,7 @@ order: 2
 
 `zponder` exposes a REST server (default port `8080`) and an optional GraphQL server (default port `8081`).
 
-When `[http].api_token` is set in `config.toml`, every REST and GraphQL endpoint except `GET /health` and `OPTIONS` preflight requests requires the header `Authorization: Bearer <api_token>`.
+When `[http].api_token` is set in `config.toml`, every REST and GraphQL endpoint except `GET /health`, `GET /ready` (and `/api/v1/ready`), and `OPTIONS` preflight requests requires the header `Authorization: Bearer <api_token>`.
 
 ## REST API
 
@@ -33,6 +33,13 @@ Returns indexer progress, dead-letter count (`raw_logs`), and LRU cache statisti
   }
 }
 ```
+
+### `GET /ready` (alias `GET /api/v1/ready`)
+
+Kubernetes / load-balancer readiness probe. Exempt from `api_token` authentication.
+
+- Returns **HTTP 200** (`{"ready": true, "status": "ready", ...}`) when running in read-only `zponder serve` mode, or when every configured indexer has caught up to within 2 blocks of the chain tip (or completed its configured `end_block`).
+- Returns **HTTP 503** (`{"ready": false, "status": "not_ready", ...}`) while any indexer is still catching up, replaying, or in an error state.
 
 ### `GET /stream` (or `GET /api/v1/stream`)
 
@@ -61,7 +68,7 @@ Returns the binary version, git commit, and Zig compiler version.
 {
   "version": "0.9.0",
   "commit": "d15a333",
-  "zig_version": "0.17.0"
+  "zig_version": "0.17.1"
 }
 ```
 
